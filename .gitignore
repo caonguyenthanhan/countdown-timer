@@ -10,6 +10,8 @@
 # production
 /build
 /dist/
+/dist-web/
+/src-tauri/target/
 
 # context pipeline temp scan files
 tree_scan_result.json

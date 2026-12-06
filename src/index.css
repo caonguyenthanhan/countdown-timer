@@ -1,0 +1,58 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+html[data-theme="dark"] {
+  --bg: #101614;
+  --surface: #18211e;
+  --raised: #202c27;
+  --line: #34453e;
+  --text: #eff6f2;
+  --muted: #a5b7ae;
+  --accent: #82d9bb;
+  --accent-ink: #102e23;
+  --accent-soft: #233e33;
+  --ok: #82d9bb;
+  --warn: #f2c47e;
+  --danger: #ff9a9a;
+  --focus: #a3e9d3;
+  --font: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --mono: "Cascadia Mono", Consolas, monospace;
+}
+
+html[data-theme="light"] {
+  --bg: #f0f4f1;
+  --surface: #ffffff;
+  --raised: #e9f0ec;
+  --line: #cbd8d0;
+  --text: #162820;
+  --muted: #52675c;
+  --accent: #17694f;
+  --accent-ink: #ffffff;
+  --accent-soft: #dbeee4;
+  --ok: #17694f;
+  --warn: #8a5200;
+  --danger: #a62b36;
+  --focus: #17694f;
+}
+
+@layer base {
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    margin: 0;
+  }
+
+  button:focus-visible,
+  input:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+}
+
+.font-mono-tabular {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}

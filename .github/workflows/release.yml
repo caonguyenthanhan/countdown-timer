@@ -1,0 +1,51 @@
+name: Release Countdown Timer Portable EXE
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g., v2.0.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create as Draft release"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Verify & Build Portable Windows EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: npm run tauri build
+      - name: Prepare Portable Asset & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $asset = "CountdownTimer-${{ inputs.tag }}-win-x64.exe"
+          Copy-Item "src-tauri/target/release/countdown-timer.exe" "release-assets/$asset"
+          $hash = (Get-FileHash "release-assets/$asset" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $asset" | Out-File -Encoding ascii -NoNewline "release-assets/SHA256SUMS.txt"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: "Power Timer ${{ inputs.tag }} (Portable Windows EXE)"
+          draft: ${{ inputs.draft }}
+          files: |
+            release-assets/*.exe
+            release-assets/SHA256SUMS.txt
