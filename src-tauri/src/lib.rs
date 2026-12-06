@@ -1,11 +1,14 @@
 mod persistence;
 mod power;
+mod shortcuts;
+mod system;
 mod timer;
 
 use persistence::{PersistenceStore, Preferences};
 use power::{PowerAction, PowerExecutor, WindowsPowerExecutor};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use system::{SystemInfo, UpdateInfo};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -66,10 +69,120 @@ fn toggle_mini(app: &AppHandle) -> bool {
     }
 }
 
+fn clean_exit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let _ = state.executor.cancel_os_shutdown();
+    if let Ok(mut eng) = state.engine.lock() {
+        let _ = eng.cancel();
+    };
+    if let Some(mini) = app.get_webview_window("mini") {
+        let _ = mini.close();
+    }
+    app.exit(0);
+}
+
 #[tauri::command]
 fn get_state(state: State<'_, AppState>) -> Result<TimerSnapshot, String> {
     let engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
     Ok(engine.snapshot())
+}
+
+#[tauri::command]
+fn get_system_info(state: State<'_, AppState>) -> Result<SystemInfo, String> {
+    let engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
+    Ok(SystemInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        is_portable: engine.is_portable(),
+        data_dir: engine.data_dir().to_string_lossy().to_string(),
+        startup_enabled: system::is_startup_enabled(),
+    })
+}
+
+#[tauri::command]
+fn set_startup(enabled: bool) -> Result<bool, String> {
+    system::set_startup_enabled(enabled)
+}
+
+#[tauri::command]
+fn check_for_update() -> Result<UpdateInfo, String> {
+    system::check_github_update(env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command]
+fn apply_verified_update(
+    app: AppHandle,
+    download_url: String,
+    checksums_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    system::download_verify_and_stage_update(&download_url, &checksums_url, &asset_name)?;
+    clean_exit(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn uninstall_and_clean_exit(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _ = system::set_startup_enabled(false);
+    let _ = state.executor.cancel_os_shutdown();
+    {
+        let mut engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
+        let _ = engine.cancel();
+        engine.wipe_all_data()?;
+    }
+    if let Some(mini) = app.get_webview_window("mini") {
+        let _ = mini.close();
+    }
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_shortcuts_status(state: State<'_, AppState>) -> Result<shortcuts::ShortcutsStatus, String> {
+    let dir = {
+        let engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
+        engine.data_dir().to_path_buf()
+    };
+    shortcuts::get_shortcuts_status(&dir)
+}
+
+#[tauri::command]
+fn apply_quick_shortcuts(
+    state: State<'_, AppState>,
+    selected_ids: Vec<String>,
+) -> Result<shortcuts::ShortcutsStatus, String> {
+    let dir = {
+        let engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
+        engine.data_dir().to_path_buf()
+    };
+    shortcuts::apply_quick_shortcuts(&dir, &selected_ids)
+}
+
+#[tauri::command]
+fn remove_single_shortcut(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<shortcuts::ShortcutsStatus, String> {
+    let dir = {
+        let engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
+        engine.data_dir().to_path_buf()
+    };
+    shortcuts::remove_single_shortcut(&dir, &id)
+}
+
+#[tauri::command]
+fn remove_quick_shortcuts(
+    state: State<'_, AppState>,
+) -> Result<shortcuts::ShortcutsStatus, String> {
+    let dir = {
+        let engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
+        engine.data_dir().to_path_buf()
+    };
+    shortcuts::remove_quick_shortcuts(&dir)
+}
+
+#[tauri::command]
+fn open_desktop_folder() -> Result<(), String> {
+    shortcuts::open_desktop_folder()
 }
 
 #[tauri::command]
@@ -190,7 +303,6 @@ fn spawn_authoritative_ticker(
 
         match effect {
             TickEffect::EnteredPreWarning => {
-                // Bring main window to attention during pre-execution warning
                 show_main(&app);
             }
             TickEffect::TriggerExecution { action, force } => {
@@ -224,7 +336,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let add15_i = MenuItem::with_id(app, "add15", "Quick +15m", true, None::<&str>)?;
     let cancel_i = MenuItem::with_id(app, "cancel", "Cancel Schedule", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit (Clean Exit)", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -268,11 +380,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 };
             }
             "quit" => {
-                let state = app.state::<AppState>();
-                if let Ok(mut eng) = state.engine.lock() {
-                    let _ = eng.cancel();
-                }
-                app.exit(0);
+                clean_exit(app);
             }
             _ => {}
         })
@@ -297,7 +405,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let store = PersistenceStore::new(PersistenceStore::default_app_dir());
+    let store = PersistenceStore::new_resolved();
     let engine = Arc::new(Mutex::new(TimerEngine::new(store)));
     let executor: Arc<dyn PowerExecutor> = Arc::new(WindowsPowerExecutor);
 
@@ -305,7 +413,9 @@ pub fn run() {
     let ticker_exec = Arc::clone(&executor);
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
         .manage(AppState { engine, executor })
         .setup(move |app| {
             setup_tray(app.handle())?;
@@ -325,8 +435,7 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        // Clean exit: clear any state and exit app cleanly
-                        window.app_handle().exit(0);
+                        clean_exit(window.app_handle());
                     }
                 } else if window.label() == "mini" {
                     api.prevent_close();
@@ -336,6 +445,16 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            get_system_info,
+            set_startup,
+            check_for_update,
+            apply_verified_update,
+            uninstall_and_clean_exit,
+            get_shortcuts_status,
+            apply_quick_shortcuts,
+            remove_single_shortcut,
+            remove_quick_shortcuts,
+            open_desktop_folder,
             schedule_duration,
             schedule_exact_time,
             add_time,

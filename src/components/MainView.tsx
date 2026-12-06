@@ -15,7 +15,15 @@ import {
 import { host } from "../lib/host";
 import { t, type Language } from "../lib/i18n";
 import { formatHms, formatLocalTime } from "../lib/time";
-import type { NoticeKind, PowerAction, Preferences, TimerSnapshot } from "../types/timer";
+import type {
+  NoticeKind,
+  PowerAction,
+  Preferences,
+  ShortcutsStatus,
+  SystemInfo,
+  TimerSnapshot,
+  UpdateInfo,
+} from "../types/timer";
 
 interface MainViewProps {
   snapshot: TimerSnapshot;
@@ -70,8 +78,30 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
   const [exactTime, setExactTime] = useState("23:30");
   const [showSettings, setShowSettings] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
+  const [showUninstallConfirm, setShowUninstallConfirm] = useState(false);
+  const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
+  const [shortcutsInfo, setShortcutsInfo] = useState<ShortcutsStatus | null>(null);
+  const [selectedShortcuts, setSelectedShortcuts] = useState<Record<string, boolean>>({
+    shutdown: true,
+    restart: true,
+    hibernate: false,
+    schedule: true,
+  });
+  const [taskbarHelper, setTaskbarHelper] = useState(false);
+  const [showShortcutPreview, setShowShortcutPreview] = useState(false);
+  const [shortcutsBusy, setShortcutsBusy] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [nowClock, setNowClock] = useState(() => new Date().toLocaleTimeString());
+
+  useEffect(() => {
+    if (showSettings) {
+      host.getSystemInfo().then(setSysInfo).catch(() => {});
+      host.getShortcutsStatus().then(setShortcutsInfo).catch(() => {});
+    }
+  }, [showSettings]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowClock(new Date().toLocaleTimeString()), 1000);
@@ -81,7 +111,9 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (showConfirm) setShowConfirm(false);
+        if (showShortcutPreview) setShowShortcutPreview(false);
+        else if (showUninstallConfirm) setShowUninstallConfirm(false);
+        else if (showConfirm) setShowConfirm(false);
         else if (showSettings) setShowSettings(false);
       }
       if ((e.ctrlKey && e.key.toLowerCase() === "r") || e.key === "F5") {
@@ -90,7 +122,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showSettings, showConfirm]);
+  }, [showSettings, showConfirm, showShortcutPreview, showUninstallConfirm]);
 
   const updatePref = async (patch: Partial<Preferences>) => {
     try {
@@ -293,7 +325,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
 
         {showSettings ? (
           <section
-            className="rounded-xl border p-4 space-y-4"
+            className="rounded-xl border p-4 space-y-4 overflow-y-auto max-h-[calc(100vh-120px)]"
             style={{ background: "var(--surface)", borderColor: "var(--line)" }}
           >
             <div
@@ -364,6 +396,284 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
               />
               <div className="text-xs font-semibold">{t(lang, "trayToggleLabel")}</div>
             </label>
+
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sysInfo?.startup_enabled ?? false}
+                onChange={async (e) => {
+                  try {
+                    const next = await host.setStartup(e.target.checked);
+                    setSysInfo((prev) => (prev ? { ...prev, startup_enabled: next } : prev));
+                  } catch (err) {
+                    setErrorMsg(String(err));
+                  }
+                }}
+                className="mt-0.5"
+              />
+              <div className="text-xs font-semibold">{t(lang, "startupToggleLabel")}</div>
+            </label>
+
+            {sysInfo && (
+              <div
+                className="p-2.5 rounded-lg border text-[11px] space-y-1"
+                style={{ background: "var(--bg)", borderColor: "var(--line)", color: "var(--muted)" }}
+              >
+                <div className="flex justify-between">
+                  <span>{t(lang, "portableModeLabel")}</span>
+                  <span className="font-semibold" style={{ color: "var(--accent)" }}>
+                    {sysInfo.is_portable ? t(lang, "modePortable") : t(lang, "modeStandalone")}
+                  </span>
+                </div>
+                <div className="font-mono-tabular truncate" title={sysInfo.data_dir}>
+                  {sysInfo.data_dir}
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 border-t space-y-2.5" style={{ borderColor: "var(--line)" }}>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">{t(lang, "shortcutsTitle")}</span>
+                {shortcutsInfo && (
+                  <span className="text-[11px] font-mono-tabular" style={{ color: "var(--accent)" }}>
+                    {shortcutsInfo.installed_count}/
+                    {shortcutsInfo.hibernate_available ? 4 : 3}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                {(shortcutsInfo?.items ?? []).map((item) => {
+                  const checked = !!selectedShortcuts[item.id] && item.available;
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs"
+                      style={{ background: "var(--bg)", borderColor: "var(--line)" }}
+                    >
+                      <label className="flex items-center gap-2 min-w-0 cursor-pointer flex-1">
+                        <input
+                          type="checkbox"
+                          disabled={!item.available}
+                          checked={checked}
+                          onChange={(e) =>
+                            setSelectedShortcuts((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ background: item.accent_color }}
+                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold capitalize truncate">{item.id}</div>
+                          <div
+                            className="text-[10px] font-mono-tabular truncate"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            {item.command_preview}
+                          </div>
+                        </div>
+                      </label>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {item.exists && item.managed && (
+                          <>
+                            <span
+                              className="text-[10px] font-semibold"
+                              style={{ color: "var(--ok)" }}
+                            >
+                              {t(lang, "shortcutInstalled")}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={shortcutsBusy}
+                              aria-label={t(lang, "removeOne")}
+                              title={t(lang, "removeOne")}
+                              onClick={async () => {
+                                setShortcutsBusy(true);
+                                setErrorMsg(null);
+                                try {
+                                  setShortcutsInfo(await host.removeSingleShortcut(item.id));
+                                } catch (err) {
+                                  setErrorMsg(String(err));
+                                } finally {
+                                  setShortcutsBusy(false);
+                                }
+                              }}
+                              className="p-1 rounded border"
+                              style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </>
+                        )}
+                        {item.exists && !item.managed && (
+                          <span className="text-[10px]" style={{ color: "var(--warn)" }}>
+                            {t(lang, "shortcutExternal")}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={taskbarHelper}
+                  onChange={(e) => setTaskbarHelper(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                  {t(lang, "taskbarGuideToggle")}
+                </span>
+              </label>
+
+              {taskbarHelper && (
+                <div
+                  className="p-2.5 rounded-lg border text-[11px] space-y-2"
+                  style={{ background: "var(--bg)", borderColor: "var(--line)", color: "var(--muted)" }}
+                >
+                  <p>{t(lang, "taskbarGuideSteps")}</p>
+                  <button
+                    type="button"
+                    onClick={() => host.openDesktopFolder()}
+                    className="px-2.5 py-1 rounded border text-[11px] font-semibold"
+                    style={{ background: "var(--raised)", borderColor: "var(--line)", color: "var(--text)" }}
+                  >
+                    {t(lang, "openDesktopFolderBtn")}
+                  </button>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    shortcutsBusy ||
+                    !(shortcutsInfo?.items ?? []).some(
+                      (i) => i.available && selectedShortcuts[i.id]
+                    )
+                  }
+                  onClick={() => setShowShortcutPreview(true)}
+                  className="py-2 rounded-lg text-xs font-semibold border transition disabled:opacity-50"
+                  style={{
+                    background: "var(--accent-soft)",
+                    borderColor: "var(--accent)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  {t(lang, "createShortcutsBtn")}
+                </button>
+                <button
+                  type="button"
+                  disabled={shortcutsBusy || (shortcutsInfo?.installed_count ?? 0) === 0}
+                  onClick={async () => {
+                    setShortcutsBusy(true);
+                    setErrorMsg(null);
+                    try {
+                      setShortcutsInfo(await host.removeQuickShortcuts());
+                    } catch (err) {
+                      setErrorMsg(String(err));
+                    } finally {
+                      setShortcutsBusy(false);
+                    }
+                  }}
+                  className="py-2 rounded-lg text-xs font-semibold border transition disabled:opacity-50"
+                  style={{ background: "var(--raised)", borderColor: "var(--line)" }}
+                >
+                  {t(lang, "removeShortcutsBtn")}
+                </button>
+              </div>
+              <p className="text-[11px]" style={{ color: "var(--muted)" }}>
+                {t(lang, "shortcutsHint")}
+              </p>
+              {shortcutsInfo && !shortcutsInfo.hibernate_available && (
+                <p className="text-[11px]" style={{ color: "var(--warn)" }}>
+                  {t(lang, "hibernateUnavailable")}
+                </p>
+              )}
+            </div>
+
+            <div className="pt-2 border-t space-y-2" style={{ borderColor: "var(--line)" }}>
+              <button
+                type="button"
+                disabled={updateBusy}
+                onClick={async () => {
+                  setUpdateBusy(true);
+                  setUpdateStatus(null);
+                  try {
+                    const info = await host.checkForUpdate();
+                    setUpdateInfo(info);
+                    if (!info.update_available) {
+                      setUpdateStatus(t(lang, "upToDateMsg"));
+                    }
+                  } catch (err) {
+                    setUpdateStatus(String(err));
+                  } finally {
+                    setUpdateBusy(false);
+                  }
+                }}
+                className="w-full py-2 rounded-lg text-xs font-semibold border transition disabled:opacity-50"
+                style={{ background: "var(--raised)", borderColor: "var(--line)" }}
+              >
+                {updateBusy ? t(lang, "updatingBtn") : t(lang, "updateBtn")}
+              </button>
+
+              {updateInfo?.update_available &&
+                updateInfo.download_url &&
+                updateInfo.checksums_url &&
+                updateInfo.asset_name && (
+                  <button
+                    type="button"
+                    disabled={updateBusy}
+                    onClick={async () => {
+                      setUpdateBusy(true);
+                      try {
+                        await host.applyVerifiedUpdate(
+                          updateInfo.download_url!,
+                          updateInfo.checksums_url!,
+                          updateInfo.asset_name!
+                        );
+                      } catch (err) {
+                        setUpdateStatus(String(err));
+                        setUpdateBusy(false);
+                      }
+                    }}
+                    className="w-full py-2 rounded-lg text-xs font-semibold border transition"
+                    style={{
+                      background: "var(--accent)",
+                      color: "var(--accent-ink)",
+                      borderColor: "var(--accent)",
+                    }}
+                  >
+                    {t(lang, "installUpdateBtn")} (v{updateInfo.latest_version})
+                  </button>
+                )}
+
+              {updateStatus && (
+                <p className="text-[11px]" style={{ color: "var(--muted)" }}>
+                  {updateStatus}
+                </p>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowUninstallConfirm(true)}
+                className="w-full py-2 rounded-lg text-xs font-semibold border transition"
+                style={{
+                  background: "var(--raised)",
+                  borderColor: "var(--danger)",
+                  color: "var(--danger)",
+                }}
+              >
+                {t(lang, "uninstallBtn")}
+              </button>
+            </div>
           </section>
         ) : (
           <section
@@ -647,6 +957,132 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
                 }}
               >
                 {t(lang, "startBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shortcut Preview Dialog */}
+      {showShortcutPreview && shortcutsInfo && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "rgba(0,0,0,0.6)" }}
+        >
+          <div
+            className="w-full max-w-sm rounded-xl border p-5 space-y-3"
+            style={{ background: "var(--surface)", borderColor: "var(--line)" }}
+          >
+            <h3 className="text-sm font-semibold">{t(lang, "previewShortcutsTitle")}</h3>
+            <p className="text-[11px] font-mono-tabular break-all" style={{ color: "var(--muted)" }}>
+              {shortcutsInfo.desktop_dir}
+            </p>
+            <div className="space-y-1.5">
+              {shortcutsInfo.items
+                .filter((i) => i.available && selectedShortcuts[i.id])
+                .map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-2 rounded-lg border text-xs flex items-center gap-2"
+                    style={{ background: "var(--bg)", borderColor: "var(--line)" }}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ background: item.accent_color }}
+                    />
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate">{item.file_name}</div>
+                      <div
+                        className="text-[10px] font-mono-tabular truncate"
+                        style={{ color: "var(--muted)" }}
+                      >
+                        {item.command_preview}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowShortcutPreview(false)}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold border"
+                style={{ background: "var(--raised)", borderColor: "var(--line)" }}
+              >
+                {t(lang, "close")}
+              </button>
+              <button
+                type="button"
+                disabled={shortcutsBusy}
+                onClick={async () => {
+                  const ids = shortcutsInfo.items
+                    .filter((i) => i.available && selectedShortcuts[i.id])
+                    .map((i) => i.id);
+                  setShortcutsBusy(true);
+                  setShowShortcutPreview(false);
+                  setErrorMsg(null);
+                  try {
+                    setShortcutsInfo(await host.applyQuickShortcuts(ids));
+                  } catch (err) {
+                    setErrorMsg(String(err));
+                  } finally {
+                    setShortcutsBusy(false);
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                style={{
+                  background: "var(--accent)",
+                  color: "var(--accent-ink)",
+                  borderColor: "var(--accent)",
+                }}
+              >
+                {t(lang, "applyShortcutsBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Uninstall / Clean Data Confirmation Dialog */}
+      {showUninstallConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "rgba(0,0,0,0.6)" }}
+        >
+          <div
+            className="w-full max-w-xs rounded-xl border p-5 space-y-4"
+            style={{ background: "var(--surface)", borderColor: "var(--line)" }}
+          >
+            <h3 className="text-base font-semibold" style={{ color: "var(--danger)" }}>
+              {t(lang, "uninstallBtn")}
+            </h3>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+              {t(lang, "uninstallConfirm")}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowUninstallConfirm(false)}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold border"
+                style={{ background: "var(--raised)", borderColor: "var(--line)" }}
+              >
+                {t(lang, "close")}
+              </button>
+              <button
+                type="button"
+                onClick={() => host.uninstallAndCleanExit()}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                style={{
+                  background: "var(--raised)",
+                  borderColor: "var(--danger)",
+                  color: "var(--danger)",
+                }}
+              >
+                {t(lang, "uninstallBtn")}
               </button>
             </div>
           </div>

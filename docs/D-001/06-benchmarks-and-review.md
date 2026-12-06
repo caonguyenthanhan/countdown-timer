@@ -20,9 +20,10 @@
 | **Frontend Build Bundle (gzip)** | Full Next.js static export + 48 UI comps | **62.8 kB** (`dist-web/`) | Zero unused UI components |
 | **External Network Requests** | Remote Vercel Blob GIF | **0** (100% offline-first, strict CSP) | Offline-first compliant |
 
-### Build Artifacts Verified
-- `src-tauri/target/release/countdown-timer.exe` (`5,076,480 bytes`)
-- `src-tauri/target/release/bundle/nsis/Countdown Timer_2.0.0_x64-setup.exe` (`2,009,044 bytes`)
+### Build Artifacts Verified (Final Portable-First Release `v2.0.0`)
+- `CountdownTimer-v2.0.0-win-x64.exe` (**4,068,352 bytes / 3.88 MiB**, stripped LTO single Portable EXE — **-96.62%** vs legacy 114.86 MiB installer, zero installer needed)
+- `SHA256SUMS.txt`: `ed15435e587ffd816e20eb32e37e46b2c1d884fe840e7586b1567b367d867978`
+- Rust Unit Tests: **11 passed, 0 failed** (`T-01`..`T-14` including Single Instance, `portable.flag`, wipe/uninstall, SHA-256 updater, and Optional Quick Shortcut Manager ownership & non-forced guards).
 
 ---
 

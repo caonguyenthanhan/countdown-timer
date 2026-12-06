@@ -62,3 +62,37 @@ export interface TimerSnapshot {
   last_error: ExecutionError | null;
   preferences: Preferences;
 }
+
+export interface SystemInfo {
+  version: string;
+  is_portable: boolean;
+  data_dir: string;
+  startup_enabled: boolean;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  asset_name: string | null;
+  download_url: string | null;
+  checksums_url: string | null;
+  release_url: string;
+}
+
+export interface ShortcutItemStatus {
+  id: string;
+  file_name: string;
+  command_preview: string;
+  accent_color: string;
+  exists: boolean;
+  managed: boolean;
+  available: boolean;
+}
+
+export interface ShortcutsStatus {
+  desktop_dir: string;
+  hibernate_available: boolean;
+  installed_count: number;
+  items: ShortcutItemStatus[];
+}

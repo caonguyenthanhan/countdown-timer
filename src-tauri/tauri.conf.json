@@ -40,28 +40,12 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": ["nsis"],
-    "createUpdaterArtifacts": false,
+    "active": false,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ],
-    "windows": {
-      "nsis": {
-        "installMode": "currentUser",
-        "languages": ["English", "Vietnamese"]
-      }
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAwMDAwMDAwMDAwMDAwMDAKUldRQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEK",
-      "endpoints": [
-        "https://github.com/caonguyenthanhan/countdown-timer/releases/latest/download/latest.json"
-      ]
-    }
+    ]
   }
 }

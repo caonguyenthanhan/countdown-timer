@@ -142,6 +142,18 @@ impl TimerEngine {
         &self.preferences
     }
 
+    pub fn is_portable(&self) -> bool {
+        self.store.is_portable()
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.store.data_dir()
+    }
+
+    pub fn wipe_all_data(&mut self) -> Result<(), String> {
+        self.store.wipe_all_data()
+    }
+
     pub fn update_preferences(&mut self, mut prefs: Preferences) -> Result<TimerSnapshot, String> {
         prefs.warning_seconds = prefs.warning_seconds.clamp(10, 600);
         if prefs.theme != "light" && prefs.theme != "dark" {

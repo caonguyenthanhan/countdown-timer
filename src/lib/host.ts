@@ -1,4 +1,11 @@
-import type { PowerAction, Preferences, TimerSnapshot } from "../types/timer";
+import type {
+  PowerAction,
+  Preferences,
+  ShortcutsStatus,
+  SystemInfo,
+  TimerSnapshot,
+  UpdateInfo,
+} from "../types/timer";
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -187,5 +194,93 @@ export const host = {
     if (!isTauriRuntime()) return;
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
     await getCurrentWindow().startDragging();
+  },
+
+  async getSystemInfo(): Promise<SystemInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        version: "2.0.0",
+        is_portable: false,
+        data_dir: "%LOCALAPPDATA%\\CountdownTimer",
+        startup_enabled: false,
+      };
+    }
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<SystemInfo>("get_system_info");
+  },
+
+  async setStartup(enabled: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return enabled;
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<boolean>("set_startup", { enabled });
+  },
+
+  async checkForUpdate(): Promise<UpdateInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        current_version: "2.0.0",
+        latest_version: "2.0.0",
+        update_available: false,
+        asset_name: null,
+        download_url: null,
+        checksums_url: null,
+        release_url: "https://github.com/caonguyenthanhan/countdown-timer/releases",
+      };
+    }
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<UpdateInfo>("check_for_update");
+  },
+
+  async applyVerifiedUpdate(
+    downloadUrl: string,
+    checksumsUrl: string,
+    assetName: string
+  ): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("apply_verified_update", { downloadUrl, checksumsUrl, assetName });
+  },
+
+  async uninstallAndCleanExit(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("uninstall_and_clean_exit");
+  },
+
+  async getShortcutsStatus(): Promise<ShortcutsStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        desktop_dir: "Desktop",
+        hibernate_available: true,
+        installed_count: 0,
+        items: [],
+      };
+    }
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<ShortcutsStatus>("get_shortcuts_status");
+  },
+
+  async applyQuickShortcuts(selectedIds: string[]): Promise<ShortcutsStatus> {
+    if (!isTauriRuntime()) return host.getShortcutsStatus();
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<ShortcutsStatus>("apply_quick_shortcuts", { selectedIds });
+  },
+
+  async removeSingleShortcut(id: string): Promise<ShortcutsStatus> {
+    if (!isTauriRuntime()) return host.getShortcutsStatus();
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<ShortcutsStatus>("remove_single_shortcut", { id });
+  },
+
+  async removeQuickShortcuts(): Promise<ShortcutsStatus> {
+    if (!isTauriRuntime()) return host.getShortcutsStatus();
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<ShortcutsStatus>("remove_quick_shortcuts");
+  },
+
+  async openDesktopFolder(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("open_desktop_folder");
   },
 };
