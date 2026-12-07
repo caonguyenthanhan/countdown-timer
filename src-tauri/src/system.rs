@@ -282,8 +282,9 @@ pub fn build_transactional_swap_script(
     let target_ps = target_exe.to_string_lossy().replace('\'', "''");
     let launch_block = if verify_launch {
         format!(
-            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"try {{ $p = Start-Process -FilePath '{target_ps}' -PassThru -ErrorAction Stop; Start-Sleep -Milliseconds 1500; $p.Refresh(); if ($p.HasExited -and $p.ExitCode -ne 0) {{ exit 99 }}; exit 0 }} catch {{ exit 98 }}\"\r\nif errorlevel 1 goto rollback\r\n",
-            target_ps = target_ps
+            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"try {{ $p = Start-Process -FilePath '{target_ps}' -PassThru -ErrorAction Stop; Start-Sleep -Milliseconds 1500; $p.Refresh(); if ($p.HasExited -and $p.ExitCode -ne 0) {{ exit 99 }}; exit 0 }} catch {{ exit 98 }}\"\r\nif errorlevel 1 goto rollback\r\nif exist \"{backup}\" del /F /Q \"{backup}\" >NUL 2>&1\r\n",
+            target_ps = target_ps,
+            backup = backup_exe.display()
         )
     } else {
         String::new()
@@ -296,7 +297,7 @@ pub fn build_transactional_swap_script(
     };
 
     format!(
-        "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{wait_block}if not exist \"{staged}\" goto fail_abort\r\ncopy /Y \"{target}\" \"{backup}\" >NUL\r\nif errorlevel 1 goto fail_abort\r\nmove /Y \"{staged}\" \"{target}\" >NUL\r\nif errorlevel 1 goto rollback\r\nif not exist \"{target}\" goto rollback\r\nfor %%A in (\"{target}\") do if %%~zA EQU 0 goto rollback\r\n{launch_block}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 0\r\n:rollback\r\nif exist \"{backup}\" copy /Y \"{backup}\" \"{target}\" >NUL\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n{relaunch_rb}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 2\r\n:fail_abort\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 1\r\n",
+        "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{wait_block}if not exist \"{staged}\" goto fail_abort\r\ncopy /Y \"{target}\" \"{backup}\" >NUL\r\nif errorlevel 1 goto fail_abort\r\nmove /Y \"{staged}\" \"{target}\" >NUL\r\nif errorlevel 1 goto rollback\r\nif not exist \"{target}\" goto rollback\r\nfor %%A in (\"{target}\") do if %%~zA EQU 0 goto rollback\r\n{launch_block}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 0\r\n:rollback\r\nif not exist \"{backup}\" goto rb_cleanup\r\nset /a rb_retries=0\r\n:rb_copy\r\ncopy /Y \"{backup}\" \"{target}\" >NUL 2>&1\r\nif not errorlevel 1 goto rb_cleanup\r\nset /a rb_retries+=1\r\nif !rb_retries! LSS 5 (\r\n  powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Sleep -Milliseconds 500\"\r\n  goto rb_copy\r\n)\r\n:rb_cleanup\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n{relaunch_rb}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 2\r\n:fail_abort\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 1\r\n",
         wait_block = wait_block,
         staged = staged_exe.display(),
         target = target_exe.display(),
@@ -306,13 +307,11 @@ pub fn build_transactional_swap_script(
     )
 }
 
-/// Removes `.bak` and `.update.exe` artifacts left beside the running executable after a healthy update.
+/// Removes stale `.update.exe` staging artifacts left beside the running executable.
+/// IMPORTANT (RISK-04 / BL-FORB-06): NEVER delete `.bak` here on startup because the
+/// transactional swap script owns `.bak` until the 1.5s launch-health probe succeeds.
 pub fn cleanup_post_update_artifacts() {
     if let Ok(exe) = std::env::current_exe() {
-        let bak = exe.with_extension("exe.bak");
-        if bak.exists() {
-            let _ = fs::remove_file(bak);
-        }
         if let Some(dir) = exe.parent() {
             let staged = dir.join("CountdownTimer.update.exe");
             if staged.exists() {
@@ -781,6 +780,90 @@ mod tests {
             fs::read(&target_cmd).unwrap(),
             b"@echo off\r\nexit /b 0\r\n",
             "Rollback must restore previous healthy binary after crash"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t25_rollback_survives_startup_and_deletes_bak_only_after_probe_pass() {
+        let dir = std::env::temp_dir().join(format!(
+            "ct_t25_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case A: Crashing v2 binary (does NOT delete .bak on startup anymore) exits 1 at ~400ms
+        // -> 1.5s probe detects crash, triggers :rollback (exit 2), and restores HEALTHY_V1!
+        let target_crash = dir.join("app_crash.cmd");
+        let staged_crash = dir.join("app_crash.update.cmd");
+        let backup_crash = dir.join("app_crash.cmd.bak");
+        let v1_bytes = b"@echo off\r\nrem HEALTHY_V1\r\nexit /b 0\r\n";
+        let v2_crash_bytes = b"@echo off\r\npowershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Sleep -Milliseconds 350\"\r\nexit /b 1\r\n";
+        fs::write(&target_crash, v1_bytes).unwrap();
+        fs::write(&staged_crash, v2_crash_bytes).unwrap();
+
+        let swap_crash = dir.join("swap_crash_t25.cmd");
+        fs::write(
+            &swap_crash,
+            build_transactional_swap_script(
+                None,
+                &staged_crash,
+                &target_crash,
+                &backup_crash,
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+        let st_crash = Command::new("cmd.exe")
+            .args(["/C", &swap_crash.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert_eq!(st_crash.code(), Some(2), "Crash within 1.5s probe must exit 2 (rollback)");
+        assert_eq!(
+            fs::read(&target_crash).unwrap(),
+            v1_bytes,
+            "Rollback MUST restore HEALTHY_V1 intact"
+        );
+        assert!(
+            backup_crash.exists(),
+            "Backup must survive during rollback (never deleted before probe succeeds)"
+        );
+
+        // Case B: Healthy v2 binary passes 1.5s probe -> swap script exits 0 AND deletes .bak!
+        let target_ok = dir.join("app_ok.cmd");
+        let staged_ok = dir.join("app_ok.update.cmd");
+        let backup_ok = dir.join("app_ok.cmd.bak");
+        let v2_ok_bytes = b"@echo off\r\nrem HEALTHY_V2\r\nexit /b 0\r\n";
+        fs::write(&target_ok, v1_bytes).unwrap();
+        fs::write(&staged_ok, v2_ok_bytes).unwrap();
+
+        let swap_ok = dir.join("swap_ok_t25.cmd");
+        fs::write(
+            &swap_ok,
+            build_transactional_swap_script(
+                None,
+                &staged_ok,
+                &target_ok,
+                &backup_ok,
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+        let st_ok = Command::new("cmd.exe")
+            .args(["/C", &swap_ok.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert_eq!(st_ok.code(), Some(0), "Healthy v2 passing probe must exit 0");
+        assert_eq!(fs::read(&target_ok).unwrap(), v2_ok_bytes);
+        assert!(
+            !backup_ok.exists(),
+            "Swap script MUST delete .bak cleanly ONLY AFTER 1.5s probe passes"
         );
 
         let _ = fs::remove_dir_all(&dir);

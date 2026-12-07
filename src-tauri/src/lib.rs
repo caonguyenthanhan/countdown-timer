@@ -75,6 +75,30 @@ fn decide_mini_close_action(is_active: bool, minimize_to_tray: bool) -> MiniClos
     }
 }
 
+fn decide_mini_close_for_status(status: TimerStatus, minimize_to_tray: bool) -> MiniCloseAction {
+    if status == TimerStatus::Executing {
+        // Never exit mid-OS-call; restore Main to show locked Executing state
+        MiniCloseAction::RestoreMain
+    } else {
+        decide_mini_close_action(
+            matches!(status, TimerStatus::Scheduled | TimerStatus::PreWarning),
+            minimize_to_tray,
+        )
+    }
+}
+
+fn can_exit_safely(status: TimerStatus) -> bool {
+    status != TimerStatus::Executing
+}
+
+fn can_apply_update(status: TimerStatus) -> bool {
+    !TimerEngine::is_busy_status(status)
+}
+
+fn can_uninstall_safely(status: TimerStatus) -> bool {
+    !TimerEngine::is_busy_status(status)
+}
+
 fn show_main_only(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -143,7 +167,7 @@ fn close_mini_off_thread(app: &AppHandle) -> Result<(), String> {
     let action = state
         .engine
         .lock()
-        .map(|e| decide_mini_close_action(e.is_active(), e.preferences().minimize_to_tray))
+        .map(|e| decide_mini_close_for_status(e.status(), e.preferences().minimize_to_tray))
         .unwrap_or(MiniCloseAction::ExitApp);
 
     match action {
@@ -203,6 +227,16 @@ fn prepare_clean_shutdown(app: &AppHandle, destroy_mini: bool) {
 }
 
 fn clean_exit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let safe = state
+        .engine
+        .lock()
+        .map(|e| can_exit_safely(e.status()))
+        .unwrap_or(true);
+    if !safe {
+        show_main(app);
+        return;
+    }
     prepare_clean_shutdown(app, true);
     app.exit(0);
 }
@@ -237,11 +271,18 @@ fn check_for_update() -> Result<UpdateInfo, String> {
 #[tauri::command]
 fn apply_verified_update(
     app: AppHandle,
+    state: State<'_, AppState>,
     download_url: String,
     checksums_url: String,
     signature_url: String,
     asset_name: String,
 ) -> Result<(), String> {
+    {
+        let engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
+        if engine.is_busy() || !can_apply_update(engine.status()) {
+            return Err("Cancel the active timer before applying an update".to_string());
+        }
+    }
     system::download_verify_and_stage_update(
         &download_url,
         &checksums_url,
@@ -254,14 +295,23 @@ fn apply_verified_update(
 
 #[tauri::command]
 fn uninstall_and_clean_exit(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let _ = system::set_startup_enabled(false);
-    let _ = state.executor.cancel_os_shutdown();
     {
         let mut engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
-        let _ = engine.cancel();
+        if engine.is_busy() || !can_uninstall_safely(engine.status()) {
+            return Err(
+                "Cancel the active or executing timer before clearing data and uninstalling"
+                    .to_string(),
+            );
+        }
         engine.wipe_all_data()?;
     }
-    prepare_clean_shutdown(&app, true);
+    let _ = system::set_startup_enabled(false);
+    if let Some(mini) = app.get_webview_window("mini") {
+        let _ = mini.destroy();
+    }
+    if let Some(tray) = app.remove_tray_by_id("main-tray") {
+        drop(tray);
+    }
     app.exit(0);
     Ok(())
 }
@@ -364,11 +414,15 @@ fn add_time(
 
 #[tauri::command]
 fn cancel_timer(app: AppHandle, state: State<'_, AppState>) -> Result<TimerSnapshot, String> {
-    let _ = state.executor.cancel_os_shutdown();
-    let snap = {
+    let (was_active, snap) = {
         let mut engine = state.engine.lock().map_err(|_| "State lock poisoned")?;
-        engine.cancel()
+        let was_active = engine.is_active();
+        let snap = engine.cancel()?;
+        (was_active, snap)
     };
+    if was_active {
+        let _ = state.executor.cancel_os_shutdown();
+    }
     broadcast_state(&app, &snap);
     Ok(snap)
 }
@@ -423,48 +477,81 @@ fn spawn_authoritative_ticker(
     engine: Arc<Mutex<TimerEngine>>,
     executor: Arc<dyn PowerExecutor>,
 ) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(250));
-        let (effect, snapshot) = {
-            let Ok(mut guard) = engine.lock() else {
-                continue;
-            };
-            let eff = guard.tick();
-            let snap = if eff != TickEffect::None {
-                Some(guard.snapshot())
-            } else {
-                None
-            };
-            (eff, snap)
-        };
+    std::thread::spawn(move || {
+        // Keep Win32 PowerRegisterSuspendResumeNotification watcher alive for ticker lifetime
+        let suspend_watcher = power::SuspendResumeWatcher::register().ok();
+        let mut prev_mono = std::time::Instant::now();
+        let mut prev_unbiased = power::query_unbiased_interrupt_ms();
 
-        if let Some(snap) = snapshot {
-            broadcast_state(&app, &snap);
-        }
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let now_mono = std::time::Instant::now();
+            let now_unbiased = power::query_unbiased_interrupt_ms();
+            let mono_delta_ms = now_mono.saturating_duration_since(prev_mono).as_millis() as i64;
+            let unbiased_delta_ms = match (now_unbiased, prev_unbiased) {
+                (Some(curr), Some(prev)) => Some(curr.saturating_sub(prev) as i64),
+                _ => None,
+            };
+            prev_mono = now_mono;
+            prev_unbiased = now_unbiased;
 
-        match effect {
-            TickEffect::EnteredPreWarning => {
-                show_main(&app);
+            let os_power_event = suspend_watcher
+                .as_ref()
+                .map(|w| w.take_resumed())
+                .unwrap_or(false);
+            let os_resumed = power::detect_ticker_resume_or_stall(
+                os_power_event,
+                mono_delta_ms,
+                unbiased_delta_ms,
+            );
+
+            let (effect, snapshot) = {
+                let Ok(mut guard) = engine.lock() else {
+                    continue;
+                };
+                let eff = guard.tick_with_resume(os_resumed);
+                let snap = if eff != TickEffect::None {
+                    Some(guard.snapshot())
+                } else {
+                    None
+                };
+                (eff, snap)
+            };
+
+            if let Some(snap) = snapshot {
+                broadcast_state(&app, &snap);
             }
-            TickEffect::TriggerExecution { action, force } => {
-                let exec_clone = Arc::clone(&executor);
-                let engine_clone = Arc::clone(&engine);
-                let app_clone = app.clone();
-                std::thread::spawn(move || {
-                    let result = exec_clone.execute(action, force);
-                    let final_snap = {
-                        let Ok(mut guard) = engine_clone.lock() else {
-                            return;
+
+            match effect {
+                TickEffect::EnteredPreWarning => {
+                    show_main(&app);
+                }
+                TickEffect::TriggerExecution {
+                    generation,
+                    action,
+                    force,
+                } => {
+                    let exec_clone = Arc::clone(&executor);
+                    let engine_clone = Arc::clone(&engine);
+                    let app_clone = app.clone();
+                    std::thread::spawn(move || {
+                        let result = exec_clone.execute(action, force);
+                        let final_snap = {
+                            let Ok(mut guard) = engine_clone.lock() else {
+                                return;
+                            };
+                            guard.complete_execution(generation, result)
                         };
-                        guard.complete_execution(result)
-                    };
-                    broadcast_state(&app_clone, &final_snap);
-                    if final_snap.status == TimerStatus::Failed {
-                        show_main(&app_clone);
-                    }
-                });
+                        if let Some(snap) = final_snap {
+                            broadcast_state(&app_clone, &snap);
+                            if snap.status == TimerStatus::Failed {
+                                show_main(&app_clone);
+                            }
+                        }
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         }
     });
 }
@@ -516,12 +603,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "cancel" => {
                 let state = app.state::<AppState>();
-                let _ = state.executor.cancel_os_shutdown();
-                if let Ok(mut eng) = state.engine.lock() {
-                    let snap = eng.cancel();
-                    drop(eng);
+                let outcome = state.engine.lock().ok().and_then(|mut eng| {
+                    let was_active = eng.is_active();
+                    eng.cancel().ok().map(|snap| (was_active, snap))
+                });
+                if let Some((was_active, snap)) = outcome {
+                    if was_active {
+                        let _ = state.executor.cancel_os_shutdown();
+                    }
                     broadcast_state(app, &snap);
-                };
+                }
             }
             "quit" => {
                 clean_exit(app);
@@ -575,12 +666,20 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     let state = window.state::<AppState>();
-                    let should_hide = state
+                    let (is_executing, should_hide) = state
                         .engine
                         .lock()
-                        .map(|e| e.is_active() && e.preferences().minimize_to_tray)
-                        .unwrap_or(false);
-                    if should_hide {
+                        .map(|e| {
+                            (
+                                !can_exit_safely(e.status()),
+                                e.is_active() && e.preferences().minimize_to_tray,
+                            )
+                        })
+                        .unwrap_or((false, false));
+                    if is_executing {
+                        // Never exit mid-OS-call while Executing
+                        api.prevent_close();
+                    } else if should_hide {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
@@ -595,7 +694,7 @@ pub fn run() {
                         .engine
                         .lock()
                         .map(|e| {
-                            decide_mini_close_action(e.is_active(), e.preferences().minimize_to_tray)
+                            decide_mini_close_for_status(e.status(), e.preferences().minimize_to_tray)
                         })
                         .unwrap_or(MiniCloseAction::ExitApp);
                     match action {
@@ -668,5 +767,41 @@ mod tests {
         assert_eq!(decide_mini_close_action(false, false), MiniCloseAction::ExitApp);
         assert_eq!(decide_mini_close_action(true, true), MiniCloseAction::HideToTray);
         assert_eq!(decide_mini_close_action(true, false), MiniCloseAction::RestoreMain);
+        // Executing MUST NEVER ExitApp (restores Main regardless of tray setting)
+        assert_eq!(
+            decide_mini_close_for_status(TimerStatus::Executing, true),
+            MiniCloseAction::RestoreMain
+        );
+        assert_eq!(
+            decide_mini_close_for_status(TimerStatus::Executing, false),
+            MiniCloseAction::RestoreMain
+        );
+    }
+
+    #[test]
+    fn t28_update_guard_rejects_active_or_executing_timer() {
+        // H6 (RISK-12): apply_verified_update MUST reject Scheduled, PreWarning, and Executing
+        assert!(can_apply_update(TimerStatus::Idle));
+        assert!(can_apply_update(TimerStatus::Executed));
+        assert!(can_apply_update(TimerStatus::Failed));
+        assert!(!can_apply_update(TimerStatus::Scheduled));
+        assert!(!can_apply_update(TimerStatus::PreWarning));
+        assert!(!can_apply_update(TimerStatus::Executing));
+
+        // H4/H6 (RISK-05d, RISK-12): update & uninstall guards block Scheduled, PreWarning, and Executing
+        assert!(can_uninstall_safely(TimerStatus::Idle));
+        assert!(can_uninstall_safely(TimerStatus::Executed));
+        assert!(can_uninstall_safely(TimerStatus::Failed));
+        assert!(!can_uninstall_safely(TimerStatus::Scheduled));
+        assert!(!can_uninstall_safely(TimerStatus::PreWarning));
+        assert!(!can_uninstall_safely(TimerStatus::Executing));
+
+        // H4 (RISK-05d): window/app exit guard blocks Executing mid-OS-call
+        assert!(!can_exit_safely(TimerStatus::Executing));
+        assert!(can_exit_safely(TimerStatus::Idle));
+        assert!(can_exit_safely(TimerStatus::Scheduled));
+        assert!(can_exit_safely(TimerStatus::PreWarning));
+        assert!(can_exit_safely(TimerStatus::Executed));
+        assert!(can_exit_safely(TimerStatus::Failed));
     }
 }

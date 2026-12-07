@@ -1,7 +1,46 @@
 use crate::power::PowerAction;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+#[cfg(windows)]
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+#[cfg(windows)]
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(
+        lp_existing_file_name: *const u16,
+        lp_new_file_name: *const u16,
+        dw_flags: u32,
+    ) -> i32;
+    fn GetLastError() -> u32;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRecovery {
+    None,
+    Valid(PersistedSession),
+    Corrupt,
+}
+
+/// Single source of truth for preference bounds and allowed enum values.
+pub fn sanitize_preferences(mut prefs: Preferences) -> Preferences {
+    prefs.warning_seconds = prefs.warning_seconds.clamp(10, 600);
+    if prefs.theme != "light" && prefs.theme != "dark" {
+        prefs.theme = "dark".to_string();
+    }
+    if prefs.language != "vi" && prefs.language != "en" {
+        prefs.language = "vi".to_string();
+    }
+    prefs
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedSession {
@@ -97,11 +136,40 @@ impl PersistenceStore {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, data).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
         }
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        #[cfg(windows)]
+        {
+            let src_wide: Vec<u16> = tmp
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let dst_wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let ok = unsafe {
+                MoveFileExW(
+                    src_wide.as_ptr(),
+                    dst_wide.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("MoveFileExW failed with Win32 error {}", err));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, path).map_err(|e| e.to_string())
+        }
     }
 
     pub fn save_session(&self, session: &PersistedSession) -> Result<(), String> {
@@ -116,24 +184,28 @@ impl PersistenceStore {
         }
     }
 
-    pub fn recover_stale_session(&self) -> Option<PersistedSession> {
+    pub fn recover_stale_session(&self) -> SessionRecovery {
         let path = self.session_path();
         if !path.exists() {
-            return None;
+            return SessionRecovery::None;
         }
         let parsed = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<PersistedSession>(&s).ok());
         let _ = fs::remove_file(path);
-        parsed
+        match parsed {
+            Some(session) => SessionRecovery::Valid(session),
+            None => SessionRecovery::Corrupt,
+        }
     }
 
     pub fn load_preferences(&self) -> Preferences {
         let path = self.prefs_path();
-        fs::read_to_string(&path)
+        let loaded = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Preferences>(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        sanitize_preferences(loaded)
     }
 
     pub fn save_preferences(&self, prefs: &Preferences) -> Result<(), String> {
