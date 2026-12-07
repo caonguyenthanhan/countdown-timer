@@ -1,4 +1,6 @@
-use crate::persistence::{PersistedSession, PersistenceStore, Preferences};
+use crate::persistence::{
+    sanitize_preferences, PersistedSession, PersistenceStore, Preferences, SessionRecovery,
+};
 use crate::power::{ExecutionError, ExecutionReceipt, PowerAction};
 use chrono::{Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,11 @@ pub enum TickEffect {
     None,
     StateChanged,
     EnteredPreWarning,
-    TriggerExecution { action: PowerAction, force: bool },
+    TriggerExecution {
+        generation: u64,
+        action: PowerAction,
+        force: bool,
+    },
 }
 
 pub struct TimerEngine {
@@ -79,6 +85,7 @@ pub struct TimerEngine {
     mono_deadline: Option<Instant>,
     last_mono: Instant,
     last_wall_ms: i64,
+    exec_generation: u64,
     notice: Option<Notice>,
     last_receipt: Option<ExecutionReceipt>,
     last_error: Option<ExecutionError>,
@@ -92,11 +99,19 @@ impl TimerEngine {
         let stale = store.recover_stale_session();
         let now_wall = Utc::now().timestamp_millis();
 
-        let notice = stale.map(|s| Notice {
-            kind: NoticeKind::RecoveredFromUnexpectedExit,
-            detail: Some(format!("{:?}", s.action)),
-            at_epoch_ms: now_wall,
-        });
+        let notice = match stale {
+            SessionRecovery::None => None,
+            SessionRecovery::Valid(s) => Some(Notice {
+                kind: NoticeKind::RecoveredFromUnexpectedExit,
+                detail: Some(format!("{:?}", s.action)),
+                at_epoch_ms: now_wall,
+            }),
+            SessionRecovery::Corrupt => Some(Notice {
+                kind: NoticeKind::RecoveredFromUnexpectedExit,
+                detail: Some("corrupt_session".to_string()),
+                at_epoch_ms: now_wall,
+            }),
+        };
 
         Self {
             status: TimerStatus::Idle,
@@ -109,6 +124,7 @@ impl TimerEngine {
             mono_deadline: None,
             last_mono: Instant::now(),
             last_wall_ms: now_wall,
+            exec_generation: 0,
             notice,
             last_receipt: None,
             last_error: None,
@@ -138,6 +154,21 @@ impl TimerEngine {
         matches!(self.status, TimerStatus::Scheduled | TimerStatus::PreWarning)
     }
 
+    pub fn status(&self) -> TimerStatus {
+        self.status
+    }
+
+    pub fn is_busy_status(status: TimerStatus) -> bool {
+        matches!(
+            status,
+            TimerStatus::Scheduled | TimerStatus::PreWarning | TimerStatus::Executing
+        )
+    }
+
+    pub fn is_busy(&self) -> bool {
+        Self::is_busy_status(self.status)
+    }
+
     pub fn preferences(&self) -> &Preferences {
         &self.preferences
     }
@@ -154,17 +185,11 @@ impl TimerEngine {
         self.store.wipe_all_data()
     }
 
-    pub fn update_preferences(&mut self, mut prefs: Preferences) -> Result<TimerSnapshot, String> {
-        prefs.warning_seconds = prefs.warning_seconds.clamp(10, 600);
-        if prefs.theme != "light" && prefs.theme != "dark" {
-            prefs.theme = "dark".to_string();
-        }
-        if prefs.language != "vi" && prefs.language != "en" {
-            prefs.language = "vi".to_string();
-        }
+    pub fn update_preferences(&mut self, prefs: Preferences) -> Result<TimerSnapshot, String> {
+        let prefs = sanitize_preferences(prefs);
         self.store.save_preferences(&prefs)?;
         self.preferences = prefs;
-        if !self.is_active() {
+        if self.status == TimerStatus::Idle {
             self.force = self.preferences.force_shutdown;
         }
         Ok(self.snapshot())
@@ -383,7 +408,10 @@ impl TimerEngine {
         Ok(self.snapshot())
     }
 
-    pub fn cancel(&mut self) -> TimerSnapshot {
+    pub fn cancel(&mut self) -> Result<TimerSnapshot, String> {
+        if self.status == TimerStatus::Executing {
+            return Err("Cannot cancel while power action is already executing".to_string());
+        }
         self.status = TimerStatus::Idle;
         self.mode = None;
         self.remaining_ms = 0;
@@ -396,15 +424,22 @@ impl TimerEngine {
             at_epoch_ms: Utc::now().timestamp_millis(),
         });
         self.store.clear_session();
-        self.snapshot()
+        Ok(self.snapshot())
     }
 
-    pub fn tick(&mut self) -> TickEffect {
-        self.tick_with_now(Instant::now(), Utc::now().timestamp_millis())
+    pub fn tick_with_resume(&mut self, os_resumed: bool) -> TickEffect {
+        self.tick_with_now(Instant::now(), Utc::now().timestamp_millis(), os_resumed)
     }
 
     /// Deterministic tick method used by both the 250ms background ticker and unit tests.
-    pub fn tick_with_now(&mut self, now_mono: Instant, now_wall_ms: i64) -> TickEffect {
+    /// `os_resumed` is supplied by Win32 PowerRegisterSuspendResumeNotification + unbiased-clock/stall check
+    /// so S0ix/S3/S4/stalls are cleanly separated from pure NTP/manual wall-clock jumps.
+    pub fn tick_with_now(
+        &mut self,
+        now_mono: Instant,
+        now_wall_ms: i64,
+        os_resumed: bool,
+    ) -> TickEffect {
         if !self.is_active() {
             self.last_mono = now_mono;
             self.last_wall_ms = now_wall_ms;
@@ -418,47 +453,55 @@ impl TimerEngine {
         self.last_mono = now_mono;
         self.last_wall_ms = now_wall_ms;
 
-        // Detect sleep/resume or system clock jump
+        // Detect pure wall-clock jump (NTP/manual adjustment)
         let significant_jump = drift_ms.abs() > CLOCK_JUMP_THRESHOLD_MS;
 
         match self.mode {
             Some(ScheduleMode::Duration) => {
-                if significant_jump {
-                    if wall_delta_ms > mono_delta_ms + 30_000 {
-                        // Likely system sleep/resume
-                        self.notice = Some(Notice {
-                            kind: NoticeKind::SleepResumeDetected,
-                            detail: Some(format!("+{}s", wall_delta_ms / 1000)),
-                            at_epoch_ms: now_wall_ms,
-                        });
-                        // Check if wall clock jumped past target while asleep/hibernated
-                        if let Some(target) = self.target_epoch_ms {
-                            if now_wall_ms >= target {
-                                // Safe grace window instead of ambush execution
-                                let grace_ms = RESUME_GRACE_SECONDS * 1000;
-                                self.remaining_ms = grace_ms;
-                                self.mono_deadline = Some(now_mono + Duration::from_millis(grace_ms));
-                                self.target_epoch_ms = Some(now_wall_ms + grace_ms as i64);
-                                self.status = TimerStatus::PreWarning;
-                                return TickEffect::EnteredPreWarning;
-                            } else {
-                                // Resumed before target: keep remaining time synced with wall target
-                                let remaining_wall_ms = (target - now_wall_ms) as u64;
-                                self.mono_deadline =
-                                    Some(now_mono + Duration::from_millis(remaining_wall_ms));
-                            }
-                        }
-                    } else {
-                        // NTP or manual clock jump: keep monotonic countdown authoritative, update wall target
-                        self.notice = Some(Notice {
-                            kind: NoticeKind::ClockAdjusted,
-                            detail: Some(format!("{}s", drift_ms / 1000)),
-                            at_epoch_ms: now_wall_ms,
-                        });
-                        if let Some(deadline) = self.mono_deadline {
-                            let rem = deadline.saturating_duration_since(now_mono).as_millis() as u64;
-                            self.target_epoch_ms = Some(now_wall_ms + rem as i64);
-                        }
+                if os_resumed {
+                    // Real OS sleep/hibernate (S0ix/S3/S4) or process/OS stall (evaluated OUTSIDE significant_jump)
+                    self.notice = Some(Notice {
+                        kind: NoticeKind::SleepResumeDetected,
+                        detail: Some(format!("+{}s", wall_delta_ms.max(0) / 1000)),
+                        at_epoch_ms: now_wall_ms,
+                    });
+                    let grace_ms = RESUME_GRACE_SECONDS * 1000;
+                    let remaining_wall_i64 = self
+                        .target_epoch_ms
+                        .map(|t| t - now_wall_ms)
+                        .unwrap_or(0);
+                    let remaining_mono_ms = self
+                        .mono_deadline
+                        .map(|d| d.saturating_duration_since(now_mono).as_millis() as u64)
+                        .unwrap_or(0);
+                    // Grant full 30s grace if woke past deadline OR with < 30s remaining (prevents sub-second wake ambush!)
+                    let needs_grace = remaining_wall_i64 < grace_ms as i64
+                        || remaining_mono_ms == 0;
+                    if needs_grace {
+                        // Safe 30s grace window for BOTH Scheduled and PreWarning — never ambush execute
+                        self.remaining_ms = grace_ms;
+                        self.mono_deadline = Some(now_mono + Duration::from_millis(grace_ms));
+                        self.target_epoch_ms = Some(now_wall_ms + grace_ms as i64);
+                        self.status = TimerStatus::PreWarning;
+                        return TickEffect::EnteredPreWarning;
+                    } else if let Some(target) = self.target_epoch_ms {
+                        // Resumed before deadline with >= 30s left: keep remaining time synced with wall target
+                        let remaining_wall_ms = (target - now_wall_ms)
+                            .clamp(0, (MAX_DURATION_SECONDS * 1000) as i64)
+                            as u64;
+                        self.mono_deadline =
+                            Some(now_mono + Duration::from_millis(remaining_wall_ms));
+                    }
+                } else if significant_jump {
+                    // Pure NTP or manual clock jump (forward OR backward): keep monotonic countdown authoritative
+                    self.notice = Some(Notice {
+                        kind: NoticeKind::ClockAdjusted,
+                        detail: Some(format!("{}s", drift_ms / 1000)),
+                        at_epoch_ms: now_wall_ms,
+                    });
+                    if let Some(deadline) = self.mono_deadline {
+                        let rem = deadline.saturating_duration_since(now_mono).as_millis() as u64;
+                        self.target_epoch_ms = Some(now_wall_ms + rem as i64);
                     }
                 }
 
@@ -470,25 +513,41 @@ impl TimerEngine {
             }
             Some(ScheduleMode::ExactTime) => {
                 let target = self.target_epoch_ms.unwrap_or(now_wall_ms);
-                if significant_jump && now_wall_ms >= target {
-                    // System woke from sleep or clock jumped past exact target -> 30s safe grace warning
+                if os_resumed {
+                    // Evaluated OUTSIDE significant_jump so S0ix (drift_ms == 0) is always handled safely
                     let grace_ms = RESUME_GRACE_SECONDS * 1000;
-                    self.remaining_ms = grace_ms;
-                    self.target_epoch_ms = Some(now_wall_ms + grace_ms as i64);
-                    self.mono_deadline = Some(now_mono + Duration::from_millis(grace_ms));
-                    self.status = TimerStatus::PreWarning;
+                    if target - now_wall_ms < grace_ms as i64 {
+                        self.remaining_ms = grace_ms;
+                        self.target_epoch_ms = Some(now_wall_ms + grace_ms as i64);
+                        self.mono_deadline = Some(now_mono + Duration::from_millis(grace_ms));
+                        self.status = TimerStatus::PreWarning;
+                        self.notice = Some(Notice {
+                            kind: NoticeKind::SleepResumeDetected,
+                            detail: Some("grace_30s".to_string()),
+                            at_epoch_ms: now_wall_ms,
+                        });
+                        return TickEffect::EnteredPreWarning;
+                    }
                     self.notice = Some(Notice {
-                        kind: if wall_delta_ms > 30_000 {
-                            NoticeKind::SleepResumeDetected
-                        } else {
-                            NoticeKind::ClockAdjusted
-                        },
-                        detail: Some("grace_30s".to_string()),
+                        kind: NoticeKind::SleepResumeDetected,
+                        detail: Some(format!("+{}s", wall_delta_ms.max(0) / 1000)),
                         at_epoch_ms: now_wall_ms,
                     });
-                    return TickEffect::EnteredPreWarning;
-                }
-                if significant_jump {
+                } else if significant_jump {
+                    if now_wall_ms >= target {
+                        // Pure forward clock jump past ExactTime target -> 30s safe grace warning
+                        let grace_ms = RESUME_GRACE_SECONDS * 1000;
+                        self.remaining_ms = grace_ms;
+                        self.target_epoch_ms = Some(now_wall_ms + grace_ms as i64);
+                        self.mono_deadline = Some(now_mono + Duration::from_millis(grace_ms));
+                        self.status = TimerStatus::PreWarning;
+                        self.notice = Some(Notice {
+                            kind: NoticeKind::ClockAdjusted,
+                            detail: Some("grace_30s".to_string()),
+                            at_epoch_ms: now_wall_ms,
+                        });
+                        return TickEffect::EnteredPreWarning;
+                    }
                     self.notice = Some(Notice {
                         kind: NoticeKind::ClockAdjusted,
                         detail: Some(format!("{}s", drift_ms / 1000)),
@@ -501,9 +560,12 @@ impl TimerEngine {
         }
 
         if self.remaining_ms == 0 {
+            self.exec_generation = self.exec_generation.wrapping_add(1);
+            let generation = self.exec_generation;
             self.status = TimerStatus::Executing;
             self.store.clear_session();
             return TickEffect::TriggerExecution {
+                generation,
                 action: self.action,
                 force: self.force,
             };
@@ -520,8 +582,12 @@ impl TimerEngine {
 
     pub fn complete_execution(
         &mut self,
+        generation: u64,
         result: Result<ExecutionReceipt, ExecutionError>,
-    ) -> TimerSnapshot {
+    ) -> Option<TimerSnapshot> {
+        if self.status != TimerStatus::Executing || generation != self.exec_generation {
+            return None;
+        }
         let now_wall = Utc::now().timestamp_millis();
         self.mode = None;
         self.target_epoch_ms = None;
@@ -550,7 +616,7 @@ impl TimerEngine {
                 });
             }
         }
-        self.snapshot()
+        Some(self.snapshot())
     }
 }
 
@@ -637,15 +703,24 @@ mod tests {
             .unwrap();
 
         // Advance 70s -> 50s left (<= 60s warning threshold)
-        let eff = engine.tick_with_now(base_mono + Duration::from_secs(70), base_wall + 70_000);
+        let eff = engine.tick_with_now(
+            base_mono + Duration::from_secs(70),
+            base_wall + 70_000,
+            false,
+        );
         assert_eq!(eff, TickEffect::EnteredPreWarning);
         assert_eq!(engine.snapshot().status, TimerStatus::PreWarning);
 
-        // Advance to 120s -> triggers execution
-        let eff2 = engine.tick_with_now(base_mono + Duration::from_secs(120), base_wall + 120_000);
+        // Advance to 120s -> triggers execution (generation 1)
+        let eff2 = engine.tick_with_now(
+            base_mono + Duration::from_secs(120),
+            base_wall + 120_000,
+            false,
+        );
         assert_eq!(
             eff2,
             TickEffect::TriggerExecution {
+                generation: 1,
                 action: PowerAction::Restart,
                 force: false
             }
@@ -653,27 +728,51 @@ mod tests {
         assert_eq!(engine.snapshot().status, TimerStatus::Executing);
 
         // Failed OS execution MUST NOT report Executed
-        let fail_snap = engine.complete_execution(Err(ExecutionError {
-            action: PowerAction::Restart,
-            force: false,
-            command: "shutdown.exe /r /t 0".to_string(),
-            exit_code: Some(5),
-            message: "Access is denied".to_string(),
-        }));
+        let fail_snap = engine
+            .complete_execution(
+                1,
+                Err(ExecutionError {
+                    action: PowerAction::Restart,
+                    force: false,
+                    command: "shutdown.exe /r /t 0".to_string(),
+                    exit_code: Some(5),
+                    message: "Access is denied".to_string(),
+                }),
+            )
+            .expect("matching generation 1 must complete");
         assert_eq!(fail_snap.status, TimerStatus::Failed);
         assert!(fail_snap.last_receipt.is_none());
         assert_eq!(fail_snap.last_error.unwrap().exit_code, Some(5));
 
-        // Verified OS execution success reports Executed with receipt
-        let ok_snap = engine.complete_execution(Ok(ExecutionReceipt {
-            action: PowerAction::Restart,
-            force: false,
-            command: "shutdown.exe /r /t 0".to_string(),
-            exit_code: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-            verified_at_epoch_ms: base_wall + 120_100,
-        }));
+        // Second execution (generation 2): Verified OS execution success reports Executed with receipt
+        let t2_mono = base_mono + Duration::from_secs(200);
+        let t2_wall = base_wall + 200_000;
+        engine
+            .schedule_duration_at(PowerAction::Restart, 10, None, t2_mono, t2_wall)
+            .unwrap();
+        let eff3 = engine.tick_with_now(t2_mono + Duration::from_secs(10), t2_wall + 10_000, false);
+        assert_eq!(
+            eff3,
+            TickEffect::TriggerExecution {
+                generation: 2,
+                action: PowerAction::Restart,
+                force: false
+            }
+        );
+        let ok_snap = engine
+            .complete_execution(
+                2,
+                Ok(ExecutionReceipt {
+                    action: PowerAction::Restart,
+                    force: false,
+                    command: "shutdown.exe /r /t 0".to_string(),
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    verified_at_epoch_ms: t2_wall + 10_100,
+                }),
+            )
+            .expect("matching generation 2 must complete");
         assert_eq!(ok_snap.status, TimerStatus::Executed);
         assert_eq!(ok_snap.last_receipt.unwrap().exit_code, 0);
         let _ = std::fs::remove_dir_all(dir);
@@ -689,8 +788,12 @@ mod tests {
             .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
             .unwrap();
 
-        // System clock jumps backwards by 20s while monotonic advances 1s
-        let _ = engine.tick_with_now(base_mono + Duration::from_secs(1), base_wall - 19_000);
+        // System clock jumps backwards by 20s while monotonic advances 1s (no OS sleep)
+        let _ = engine.tick_with_now(
+            base_mono + Duration::from_secs(1),
+            base_wall - 19_000,
+            false,
+        );
         let snap = engine.snapshot();
         assert_eq!(snap.status, TimerStatus::Scheduled);
         assert_eq!(snap.remaining_ms, 599_000);
@@ -714,8 +817,12 @@ mod tests {
             )
             .unwrap();
 
-        // Machine sleeps for 10 minutes (600s wall jump, 1s mono)
-        let eff = engine.tick_with_now(base_mono + Duration::from_secs(1), base_wall + 600_000);
+        // Machine sleeps/hibernates for 10 minutes (600s wall jump, 1s mono, os_resumed = true)
+        let eff = engine.tick_with_now(
+            base_mono + Duration::from_secs(1),
+            base_wall + 600_000,
+            true,
+        );
         assert_eq!(eff, TickEffect::EnteredPreWarning);
         let snap = engine.snapshot();
         assert_eq!(snap.status, TimerStatus::PreWarning);
@@ -744,7 +851,7 @@ mod tests {
         // Normal cancel clears session cleanly
         let mut engine2 = TimerEngine::new(PersistenceStore::new(dir.clone()));
         engine2.schedule_duration(PowerAction::Sleep, 300, None).unwrap();
-        let cancelled = engine2.cancel();
+        let cancelled = engine2.cancel().unwrap();
         assert_eq!(cancelled.status, TimerStatus::Idle);
         assert_eq!(cancelled.notice.unwrap().kind, NoticeKind::Cancelled);
         let _ = std::fs::remove_dir_all(dir);
@@ -795,8 +902,12 @@ mod tests {
             .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
             .unwrap();
 
-        // Simulate 4-minute Hibernate (wall jumps +240s, monotonic advances 1s)
-        let eff = engine.tick_with_now(base_mono + Duration::from_secs(1), base_wall + 240_000);
+        // Simulate 4-minute Hibernate (wall jumps +240s, monotonic advances 1s, os_resumed = true)
+        let eff = engine.tick_with_now(
+            base_mono + Duration::from_secs(1),
+            base_wall + 240_000,
+            true,
+        );
         assert_eq!(eff, TickEffect::StateChanged);
         let snap = engine.snapshot();
         assert_eq!(snap.status, TimerStatus::Scheduled);
@@ -804,7 +915,11 @@ mod tests {
         assert_eq!(snap.notice.unwrap().kind, NoticeKind::SleepResumeDetected);
 
         // Simulate 5m30s more Hibernate (total 9m30s -> 30s left <= 60s warning threshold)
-        let eff2 = engine.tick_with_now(base_mono + Duration::from_secs(2), base_wall + 570_000);
+        let eff2 = engine.tick_with_now(
+            base_mono + Duration::from_secs(2),
+            base_wall + 570_000,
+            true,
+        );
         assert_eq!(eff2, TickEffect::EnteredPreWarning);
         assert_eq!(engine.snapshot().status, TimerStatus::PreWarning);
         assert_eq!(engine.snapshot().remaining_ms, 30_000);
@@ -818,6 +933,322 @@ mod tests {
             reboot_snap.notice.unwrap().kind,
             NoticeKind::RecoveredFromUnexpectedExit
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t24_s0ix_hibernate_vs_forward_ntp_safety() {
+        use crate::power::{
+            detect_ticker_resume_or_stall, query_unbiased_interrupt_ms, SuspendResumeWatcher,
+        };
+
+        // Live OS API smoke verification on Windows host
+        let watcher = SuspendResumeWatcher::register().expect("Win32 suspend watcher must register");
+        assert!(!watcher.take_resumed());
+        drop(watcher);
+        assert!(query_unbiased_interrupt_ms().is_some());
+
+        // Ticker predicate: separates S0ix, Hibernate, and OS/thread stall from pure NTP
+        assert!(!detect_ticker_resume_or_stall(false, 250, Some(250))); // Normal / pure NTP
+        assert!(detect_ticker_resume_or_stall(true, 1_000, Some(1_000))); // Hibernate S4 (PBT_APMRESUMEAUTOMATIC)
+        assert!(detect_ticker_resume_or_stall(false, 700_000, Some(250))); // S0ix unbiased gap
+        assert!(detect_ticker_resume_or_stall(false, 700_000, Some(700_000))); // OS/thread stall
+
+        let base_mono = Instant::now();
+        let base_wall = 1_700_000_000_000i64;
+
+        // (a1) Duration Scheduled -> S0ix/stall wake past deadline (drift_ms == 0) -> 30s PreWarning grace
+        {
+            let (store, dir) = temp_store();
+            let mut engine = TimerEngine::new(store);
+            engine
+                .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
+                .unwrap();
+            let resumed = detect_ticker_resume_or_stall(false, 700_000, Some(250));
+            let eff = engine.tick_with_now(
+                base_mono + Duration::from_secs(700),
+                base_wall + 700_000,
+                resumed,
+            );
+            assert_eq!(eff, TickEffect::EnteredPreWarning);
+            let snap = engine.snapshot();
+            assert_eq!(snap.status, TimerStatus::PreWarning);
+            assert_eq!(snap.remaining_ms, 30_000);
+            assert_eq!(snap.notice.unwrap().kind, NoticeKind::SleepResumeDetected);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // (a2) Duration ALREADY in PreWarning -> S0ix/stall past deadline -> fresh 30s grace
+        {
+            let (store, dir) = temp_store();
+            let mut engine = TimerEngine::new(store);
+            engine
+                .schedule_duration_at(PowerAction::Shutdown, 45, None, base_mono, base_wall)
+                .unwrap();
+            assert_eq!(engine.snapshot().status, TimerStatus::PreWarning);
+            let resumed = detect_ticker_resume_or_stall(false, 90_000, Some(90_000)); // OS stall
+            let eff = engine.tick_with_now(
+                base_mono + Duration::from_secs(90),
+                base_wall + 90_000,
+                resumed,
+            );
+            assert_eq!(eff, TickEffect::EnteredPreWarning);
+            assert_eq!(engine.snapshot().status, TimerStatus::PreWarning);
+            assert_eq!(engine.snapshot().remaining_ms, 30_000);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // (a3) ExactTime Scheduled & PreWarning -> S0ix past deadline (drift_ms == 0) -> 30s grace
+        for initial_secs in [600i64, 45i64] {
+            let (store, dir) = temp_store();
+            let mut engine = TimerEngine::new(store);
+            engine
+                .schedule_exact_epoch_at(
+                    PowerAction::Shutdown,
+                    base_wall + initial_secs * 1000,
+                    None,
+                    base_mono,
+                    base_wall,
+                )
+                .unwrap();
+            let eff = engine.tick_with_now(
+                base_mono + Duration::from_secs(700),
+                base_wall + 700_000,
+                true,
+            );
+            assert_eq!(eff, TickEffect::EnteredPreWarning);
+            assert_eq!(engine.snapshot().status, TimerStatus::PreWarning);
+            assert_eq!(engine.snapshot().remaining_ms, 30_000);
+            assert_eq!(
+                engine.snapshot().notice.unwrap().kind,
+                NoticeKind::SleepResumeDetected
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // (b) S0ix wake BEFORE deadline (drift_ms == 0, os_resumed = true) emits SleepResumeDetected
+        {
+            let (store, dir) = temp_store();
+            let mut engine = TimerEngine::new(store);
+            engine
+                .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
+                .unwrap();
+            let eff = engine.tick_with_now(
+                base_mono + Duration::from_secs(240),
+                base_wall + 240_000,
+                true,
+            );
+            assert_eq!(eff, TickEffect::StateChanged);
+            let snap = engine.snapshot();
+            assert_eq!(snap.status, TimerStatus::Scheduled);
+            assert_eq!(snap.remaining_ms, 360_000);
+            assert_eq!(snap.notice.unwrap().kind, NoticeKind::SleepResumeDetected);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // (b2) S0ix wake 50ms BEFORE deadline -> MUST still grant full 30s grace (no sub-second ambush!)
+        {
+            let (store, dir) = temp_store();
+            let mut engine = TimerEngine::new(store);
+            engine
+                .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
+                .unwrap();
+            let eff = engine.tick_with_now(
+                base_mono + Duration::from_millis(599_950),
+                base_wall + 599_950,
+                true,
+            );
+            assert_eq!(eff, TickEffect::EnteredPreWarning);
+            assert_eq!(engine.snapshot().status, TimerStatus::PreWarning);
+            assert_eq!(engine.snapshot().remaining_ms, 30_000);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // (d) Pure forward NTP +605s (os_resumed = false, mono = 250ms):
+        //     Duration preserves monotonic remaining (ClockAdjusted);
+        //     ExactTime past target grants 30s grace (ClockAdjusted).
+        {
+            let (store, dir) = temp_store();
+            let mut engine = TimerEngine::new(store);
+            engine
+                .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
+                .unwrap();
+            let resumed = detect_ticker_resume_or_stall(false, 250, Some(250));
+            assert!(!resumed);
+            let eff = engine.tick_with_now(
+                base_mono + Duration::from_millis(250),
+                base_wall + 605_250,
+                resumed,
+            );
+            assert_eq!(eff, TickEffect::StateChanged);
+            let snap = engine.snapshot();
+            assert_eq!(snap.status, TimerStatus::Scheduled);
+            assert_eq!(snap.remaining_ms, 599_750);
+            assert_eq!(snap.notice.unwrap().kind, NoticeKind::ClockAdjusted);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        {
+            let (store, dir) = temp_store();
+            let mut engine = TimerEngine::new(store);
+            engine
+                .schedule_exact_epoch_at(
+                    PowerAction::Shutdown,
+                    base_wall + 300_000,
+                    None,
+                    base_mono,
+                    base_wall,
+                )
+                .unwrap();
+            let eff = engine.tick_with_now(
+                base_mono + Duration::from_millis(250),
+                base_wall + 605_250,
+                false,
+            );
+            assert_eq!(eff, TickEffect::EnteredPreWarning);
+            let snap = engine.snapshot();
+            assert_eq!(snap.status, TimerStatus::PreWarning);
+            assert_eq!(snap.remaining_ms, 30_000);
+            assert_eq!(snap.notice.unwrap().kind, NoticeKind::ClockAdjusted);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn t26_executing_guards_generation_cancel_and_exit() {
+        let (store, dir) = temp_store();
+        let mut engine = TimerEngine::new(store);
+        let base_mono = Instant::now();
+        let base_wall = 1_700_000_000_000i64;
+
+        engine
+            .schedule_duration_at(PowerAction::Sleep, 10, Some(false), base_mono, base_wall)
+            .unwrap();
+        let eff = engine.tick_with_now(base_mono + Duration::from_secs(10), base_wall + 10_000, false);
+        let gen1 = match eff {
+            TickEffect::TriggerExecution { generation, .. } => generation,
+            other => panic!("Expected TriggerExecution, got {:?}", other),
+        };
+        assert_eq!(engine.status(), TimerStatus::Executing);
+        assert!(engine.is_busy());
+
+        // 1. cancel() MUST reject while Executing
+        assert!(engine.cancel().is_err());
+        assert_eq!(engine.status(), TimerStatus::Executing);
+
+        // 2. update_preferences MUST NOT mutate active/executing snapshot.force
+        let mut prefs = engine.preferences().clone();
+        prefs.force_shutdown = true;
+        let updated = engine.update_preferences(prefs).unwrap();
+        assert!(!updated.force, "Executing snapshot.force must stay immutable");
+        assert!(updated.preferences.force_shutdown);
+
+        // 3. Stale generation worker MUST return None and leave current state intact
+        let stale_res = engine.complete_execution(
+            gen1 + 99,
+            Ok(ExecutionReceipt {
+                action: PowerAction::Sleep,
+                force: false,
+                command: "stale".to_string(),
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                verified_at_epoch_ms: base_wall + 11_000,
+            }),
+        );
+        assert!(stale_res.is_none());
+        assert_eq!(engine.status(), TimerStatus::Executing);
+
+        // 4. Matching generation completes cleanly; duplicate completion returns None
+        let ok = engine
+            .complete_execution(
+                gen1,
+                Ok(ExecutionReceipt {
+                    action: PowerAction::Sleep,
+                    force: false,
+                    command: "PowrProf.dll::SetSuspendState(hibernate=0, force=0, wakeup_disabled=0)".to_string(),
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    verified_at_epoch_ms: base_wall + 12_000,
+                }),
+            )
+            .expect("matching generation must succeed");
+        assert_eq!(ok.status, TimerStatus::Executed);
+        assert!(engine
+            .complete_execution(
+                gen1,
+                Err(ExecutionError {
+                    action: PowerAction::Sleep,
+                    force: false,
+                    command: "dup".to_string(),
+                    exit_code: Some(1),
+                    message: "dup".to_string(),
+                }),
+            )
+            .is_none());
+
+        // 5. After starting a new schedule, old gen1 worker STILL cannot clobber it
+        engine
+            .schedule_duration_at(PowerAction::Shutdown, 300, Some(false), base_mono, base_wall)
+            .unwrap();
+        assert!(engine
+            .complete_execution(
+                gen1,
+                Ok(ExecutionReceipt {
+                    action: PowerAction::Sleep,
+                    force: false,
+                    command: "late".to_string(),
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    verified_at_epoch_ms: base_wall + 20_000,
+                }),
+            )
+            .is_none());
+        assert_eq!(engine.status(), TimerStatus::Scheduled);
+        assert_eq!(engine.snapshot().action, PowerAction::Shutdown);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t27_durable_write_corrupt_session_and_unsanitized_prefs_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "ct_t27_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Atomic overwrite via MoveFileExW + sync_all leaves valid JSON with no stale .tmp
+        let store = PersistenceStore::new(dir.clone());
+        let mut p1 = Preferences::default();
+        p1.warning_seconds = 30;
+        store.save_preferences(&p1).unwrap();
+        let mut p2 = p1.clone();
+        p2.warning_seconds = 90;
+        store.save_preferences(&p2).unwrap();
+        assert_eq!(store.load_preferences().warning_seconds, 90);
+        assert!(!dir.join("preferences.json.tmp").exists());
+
+        // 2. Corrupt session.json + out-of-range preferences.json on startup
+        std::fs::write(dir.join("session.json"), "{truncated_corrupt_json").unwrap();
+        std::fs::write(
+            dir.join("preferences.json"),
+            r#"{"warning_seconds":0,"force_shutdown":false,"minimize_to_tray":true,"theme":"bad","language":"zz"}"#,
+        )
+        .unwrap();
+
+        let engine = TimerEngine::new(PersistenceStore::new(dir.clone()));
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, TimerStatus::Idle);
+        assert_eq!(
+            snap.notice.as_ref().map(|n| &n.kind),
+            Some(&NoticeKind::RecoveredFromUnexpectedExit),
+            "Corrupt session.json MUST emit RecoveredFromUnexpectedExit notice"
+        );
+        assert!(!dir.join("session.json").exists(), "Corrupt session.json must be removed");
+        assert_eq!(snap.preferences.warning_seconds, 10, "warning_seconds=0 must clamp to 10");
+        assert_eq!(snap.preferences.theme, "dark");
+        assert_eq!(snap.preferences.language, "vi");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

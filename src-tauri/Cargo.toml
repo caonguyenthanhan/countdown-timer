@@ -1,6 +1,6 @@
 [package]
 name = "countdown-timer"
-version = "2.0.3"
+version = "2.0.4"
 description = "Portable-first, offline-first Windows power management countdown utility"
 authors = ["caonguyenthanhan"]
 edition = "2021"

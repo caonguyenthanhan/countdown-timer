@@ -48,6 +48,56 @@ const ADD_PRESETS = [
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 100; // 628.32
 
+/** H3 (RISK-03): Auto-close Settings & blocking modals so PreWarning/Executing/Failed cannot be hidden. */
+export function shouldAutoCloseOverlays(status: TimerSnapshot["status"]): boolean {
+  return status === "pre_warning" || status === "executing" || status === "failed";
+}
+
+/** H3 (RISK-07): Display active/executing snapshot.force while locked; preferences.force_shutdown only when unlocked. */
+export function resolveHeaderForce(snapshot: TimerSnapshot): boolean {
+  return isTimerLocked(snapshot.status) ? snapshot.force : snapshot.preferences.force_shutdown;
+}
+
+/** H3 (RISK-05 UI): Lock setup controls & action buttons during Scheduled, PreWarning, AND Executing. */
+export function isTimerLocked(status: TimerSnapshot["status"]): boolean {
+  return status === "scheduled" || status === "pre_warning" || status === "executing";
+}
+
+/** H3 (RISK-05 UI): Show 00:00:00 while Executing instead of setup preview minutes. */
+export function resolveDisplayMs(snapshot: TimerSnapshot, setupPreviewMs: number): number {
+  if (snapshot.status === "executing") return 0;
+  if (snapshot.status === "scheduled" || snapshot.status === "pre_warning") {
+    return snapshot.remaining_ms;
+  }
+  return setupPreviewMs;
+}
+
+/** H3 (RISK-05 UI): Activate statusExecuting and statusExecuted i18n keys instead of showing "Ready". */
+export function resolveRingStatusKey(
+  status: TimerSnapshot["status"]
+):
+  | "statusPreWarning"
+  | "statusExecuting"
+  | "statusExecuted"
+  | "statusFailed"
+  | "statusScheduled"
+  | "statusIdle" {
+  switch (status) {
+    case "pre_warning":
+      return "statusPreWarning";
+    case "executing":
+      return "statusExecuting";
+    case "executed":
+      return "statusExecuted";
+    case "failed":
+      return "statusFailed";
+    case "scheduled":
+      return "statusScheduled";
+    default:
+      return "statusIdle";
+  }
+}
+
 function noticeText(lang: Language, kind: NoticeKind): string {
   switch (kind) {
     case "clock_adjusted":
@@ -69,6 +119,8 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
   const lang: Language = snapshot.preferences.language === "en" ? "en" : "vi";
   const isDark = snapshot.preferences.theme === "dark";
   const isActive = snapshot.status === "scheduled" || snapshot.status === "pre_warning";
+  const isExecuting = snapshot.status === "executing";
+  const isLocked = isTimerLocked(snapshot.status);
   const isWarn = snapshot.status === "pre_warning";
   const isFailed = snapshot.status === "failed";
 
@@ -96,6 +148,15 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [nowClock, setNowClock] = useState(() => new Date().toLocaleTimeString());
+
+  useEffect(() => {
+    if (shouldAutoCloseOverlays(snapshot.status)) {
+      setShowSettings(false);
+      setShowConfirm(false);
+      setShowShortcutPreview(false);
+      setShowUninstallConfirm(false);
+    }
+  }, [snapshot.status]);
 
   useEffect(() => {
     if (showSettings) {
@@ -134,8 +195,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
     }
   };
 
-  const previewMs = (() => {
-    if (isActive) return snapshot.remaining_ms;
+  const setupPreviewMs = (() => {
     if (scheduleTab === "duration") {
       return Number.isFinite(selectedMinutes) && selectedMinutes > 0
         ? selectedMinutes * 60_000
@@ -151,10 +211,12 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
     return target.getTime() - Date.now();
   })();
 
+  const previewMs = resolveDisplayMs(snapshot, setupPreviewMs);
+
   const ringOffset = isActive
     ? RING_CIRCUMFERENCE *
       (1 - (snapshot.total_ms > 0 ? snapshot.remaining_ms / snapshot.total_ms : 0))
-    : isFailed
+    : isExecuting || isFailed
     ? RING_CIRCUMFERENCE
     : 0;
 
@@ -192,7 +254,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
 
   const ringStrokeColor = isFailed
     ? "var(--danger)"
-    : isWarn
+    : isWarn || isExecuting
     ? "var(--warn)"
     : "var(--accent)";
 
@@ -218,7 +280,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
               {t(lang, "appTitle")}
             </h1>
             <p className="text-[11px] leading-tight" style={{ color: "var(--muted)" }}>
-              {snapshot.preferences.force_shutdown
+              {resolveHeaderForce(snapshot)
                 ? t(lang, "forcedBadge")
                 : t(lang, "nonForcedBadge")}
             </p>
@@ -268,9 +330,10 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
           </button>
           <button
             type="button"
+            disabled={isExecuting}
             onClick={() => setShowSettings((v) => !v)}
             aria-label={t(lang, "settingsTitle")}
-            className="w-8 h-8 rounded-lg border flex items-center justify-center transition"
+            className="w-8 h-8 rounded-lg border flex items-center justify-center transition disabled:opacity-45"
             style={{
               background: showSettings ? "var(--accent-soft)" : "var(--raised)",
               borderColor: showSettings ? "var(--accent)" : "var(--line)",
@@ -706,12 +769,12 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
                   { id: "restart", Icon: RotateCcw },
                 ] as const
               ).map(({ id, Icon }) => {
-                const activeBtn = (isActive ? snapshot.action : selectedAction) === id;
+                const activeBtn = (isLocked ? snapshot.action : selectedAction) === id;
                 return (
                   <button
                     key={id}
                     type="button"
-                    disabled={isActive}
+                    disabled={isLocked}
                     onClick={() => setSelectedAction(id)}
                     aria-pressed={activeBtn}
                     className="flex items-center justify-center gap-1.5 py-2 px-1 rounded-md text-xs font-semibold border transition disabled:opacity-55"
@@ -757,7 +820,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
                   className="text-[10px] uppercase tracking-widest"
                   style={{ color: "var(--muted)" }}
                 >
-                  {isActive
+                  {isLocked
                     ? actionLabel(snapshot.action)
                     : scheduleTab === "exact"
                     ? t(lang, "modeExact")
@@ -767,15 +830,9 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
                   {formatHms(previewMs)}
                 </div>
                 <div className="text-xs font-medium" style={{ color: ringStrokeColor }}>
-                  {isWarn
-                    ? t(lang, "statusPreWarning")
-                    : isActive
-                    ? snapshot.target_epoch_ms
-                      ? `${t(lang, "targetPrefix")} ${formatLocalTime(snapshot.target_epoch_ms)}`
-                      : t(lang, "statusScheduled")
-                    : isFailed
-                    ? t(lang, "statusFailed")
-                    : t(lang, "statusIdle")}
+                  {snapshot.status === "scheduled" && snapshot.target_epoch_ms
+                    ? `${t(lang, "targetPrefix")} ${formatLocalTime(snapshot.target_epoch_ms)}`
+                    : t(lang, resolveRingStatusKey(snapshot.status))}
                 </div>
               </div>
             </div>
@@ -792,8 +849,8 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
               </div>
             )}
 
-            {/* 4. Schedule Controls or Active Extend Controls */}
-            {!isActive ? (
+            {/* 4. Schedule Controls, Locked Executing Card, or Active Extend Controls */}
+            {!isLocked ? (
               <div className="space-y-3">
                 <div
                   className="flex border-b"
@@ -884,6 +941,18 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
                   {t(lang, "scheduleBtn")} • {actionLabel(selectedAction)}
                 </button>
               </div>
+            ) : isExecuting ? (
+              <div
+                role="status"
+                className="px-3 py-3 rounded-lg border text-xs font-semibold text-center"
+                style={{
+                  background: "var(--raised)",
+                  borderColor: "var(--warn)",
+                  color: "var(--warn)",
+                }}
+              >
+                {t(lang, "statusExecuting")}
+              </div>
             ) : (
               <div className="space-y-2.5">
                 <div className="grid grid-cols-4 gap-2">
@@ -927,7 +996,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
           <Clock className="w-3.5 h-3.5" />
           {nowClock}
         </span>
-        <span>v2.0.3 • {t(lang, "offlineFooter")}</span>
+        <span>v2.0.4 • {t(lang, "offlineFooter")}</span>
       </footer>
 
       {/* Confirmation Dialog */}
@@ -1088,7 +1157,14 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
               </button>
               <button
                 type="button"
-                onClick={() => host.uninstallAndCleanExit()}
+                onClick={async () => {
+                  try {
+                    await host.uninstallAndCleanExit();
+                  } catch (err) {
+                    setShowUninstallConfirm(false);
+                    setErrorMsg(String(err));
+                  }
+                }}
                 className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
                 style={{
                   background: "var(--raised)",
