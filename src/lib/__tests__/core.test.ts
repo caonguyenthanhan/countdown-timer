@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { detectMiniWindow } from "../host";
 import { translations } from "../i18n";
 import { formatHms, parseCustomDurationSeconds } from "../time";
 
@@ -21,9 +22,20 @@ describe("parseCustomDurationSeconds", () => {
 });
 
 describe("i18n EN/VI parity", () => {
-  it("has identical keys in both Vietnamese and English dictionaries", () => {
+  it("has identical keys in both Vietnamese and English dictionaries including closeMini", () => {
     const viKeys = Object.keys(translations.vi).sort();
     const enKeys = Object.keys(translations.en).sort();
     expect(viKeys).toEqual(enKeys);
+    expect(translations.vi.closeMini).toBeTruthy();
+    expect(translations.en.closeMini).toBeTruthy();
+  });
+});
+
+describe("detectMiniWindow", () => {
+  it("prioritizes Tauri window label and supports query fallback", () => {
+    expect(detectMiniWindow("mini", "")).toBe(true);
+    expect(detectMiniWindow("main", "?window=mini")).toBe(false);
+    expect(detectMiniWindow(null, "?window=mini")).toBe(true);
+    expect(detectMiniWindow(null, "")).toBe(false);
   });
 });

@@ -1,4 +1,7 @@
-# D-003 — Final Acceptance Gate & Project Feature Freeze Report (`v2.0.1`)
+> **GOVERNANCE ERRATUM (2026-12-07 — Reclassified as Master Self-Review):**
+> This D-003 document was originally authored by the implementing Master agent without spawning an independent AI-r reviewer session, and therefore constitutes a **Master Self-Review**, NOT an Independent Review. Original audit content and timestamps below are preserved verbatim for audit-trail integrity. Beginning with Hotfix `v2.0.2`, true role-separated **AI-r** review is enforced with recorded Reviewer Session IDs, live Release Binary checks, and real Windows screenshots.
+
+# D-003 — Master Self-Review & Release Stabilization Report (`v2.0.1`) [Reclassified from Independent Review]
 
 - **Status:** **D-003 CLOSED — PROJECT IN FULL FEATURE FREEZE** (Awaiting Owner Acceptance before merge/publish)
 - **Stabilization Branch:** `release/v2.0.1-stabilization` (isolated — **NOT merged to `main`**, **NOT published**)
