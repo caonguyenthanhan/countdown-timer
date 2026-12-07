@@ -16,6 +16,12 @@ const ICON_RESTART: &[u8] = include_bytes!("../icons/shortcut-restart.ico");
 const ICON_HIBERNATE: &[u8] = include_bytes!("../icons/shortcut-hibernate.ico");
 const ICON_SCHEDULE: &[u8] = include_bytes!("../icons/shortcut-schedule.ico");
 
+#[cfg(windows)]
+#[link(name = "PowrProf")]
+extern "system" {
+    fn IsPwrHibernateAllowed() -> u8;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutSpec {
     pub id: &'static str,
@@ -48,23 +54,12 @@ pub struct ShortcutsStatus {
     pub items: Vec<ShortcutItemStatus>,
 }
 
-/// Read-only check of Windows Hibernate availability.
+/// Authoritative read-only check of Windows Hibernate availability via Win32 `IsPwrHibernateAllowed()`.
 /// Never modifies any Windows power configuration.
 pub fn is_hibernate_available() -> bool {
     #[cfg(windows)]
     {
-        use winreg::enums::HKEY_LOCAL_MACHINE;
-        use winreg::RegKey;
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        if let Ok(key) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Control\Power") {
-            if let Ok(enabled) = key.get_value::<u32, _>("HibernateEnabled") {
-                return enabled != 0;
-            }
-            if let Ok(enabled) = key.get_value::<u32, _>("HibernateEnabledDefault") {
-                return enabled != 0;
-            }
-        }
-        Path::new(r"C:\hiberfil.sys").exists()
+        unsafe { IsPwrHibernateAllowed() != 0 }
     }
     #[cfg(not(windows))]
     {
@@ -177,8 +172,6 @@ fn ps_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// Inspects an existing `.lnk` file's Description to verify it is owned by Power Timer.
-/// Never touches shortcuts that do not carry `OWNERSHIP_MARKER`.
 fn is_managed_shortcut(lnk_path: &Path) -> bool {
     if !lnk_path.exists() {
         return false;
@@ -206,12 +199,12 @@ fn is_managed_shortcut(lnk_path: &Path) -> bool {
     }
 }
 
-pub fn get_shortcuts_status(_data_dir: &Path) -> Result<ShortcutsStatus, String> {
-    let desktop = resolve_desktop_dir()?;
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("CountdownTimer.exe"));
-    let specs = build_shortcut_specs(&exe);
-    let hib = is_hibernate_available();
-
+pub fn get_shortcuts_status_in_dir(
+    desktop: &Path,
+    exe: &Path,
+    hib: bool,
+) -> Result<ShortcutsStatus, String> {
+    let specs = build_shortcut_specs(exe);
     let mut installed_count = 0usize;
     let items = specs
         .iter()
@@ -246,20 +239,23 @@ pub fn get_shortcuts_status(_data_dir: &Path) -> Result<ShortcutsStatus, String>
     })
 }
 
-/// Creates or updates ONLY the user-selected shortcut IDs on Desktop.
-/// Refuses to overwrite any existing `.lnk` file that does not carry `OWNERSHIP_MARKER`.
-pub fn apply_quick_shortcuts(
+pub fn get_shortcuts_status(_data_dir: &Path) -> Result<ShortcutsStatus, String> {
+    let desktop = resolve_desktop_dir()?;
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("CountdownTimer.exe"));
+    get_shortcuts_status_in_dir(&desktop, &exe, is_hibernate_available())
+}
+
+pub fn apply_quick_shortcuts_in_dir(
+    desktop: &Path,
     data_dir: &Path,
+    exe: &Path,
+    hib: bool,
     selected_ids: &[String],
 ) -> Result<ShortcutsStatus, String> {
     if selected_ids.is_empty() {
         return Err("Select at least one shortcut to create or update".to_string());
     }
-    let desktop = resolve_desktop_dir()?;
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe path: {}", e))?;
-    let hib = is_hibernate_available();
-    let specs = build_shortcut_specs(&exe);
-
+    let specs = build_shortcut_specs(exe);
     let mut ps_lines = vec!["$ws = New-Object -ComObject WScript.Shell".to_string()];
     let mut created_any = false;
 
@@ -312,14 +308,32 @@ pub fn apply_quick_shortcuts(
         }
     }
 
-    get_shortcuts_status(data_dir)
+    get_shortcuts_status_in_dir(desktop, exe, hib)
 }
 
-/// Deletes a single managed shortcut by ID. Never removes non-app shortcuts.
-pub fn remove_single_shortcut(data_dir: &Path, id: &str) -> Result<ShortcutsStatus, String> {
+pub fn apply_quick_shortcuts(
+    data_dir: &Path,
+    selected_ids: &[String],
+) -> Result<ShortcutsStatus, String> {
     let desktop = resolve_desktop_dir()?;
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("CountdownTimer.exe"));
-    let specs = build_shortcut_specs(&exe);
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe path: {}", e))?;
+    apply_quick_shortcuts_in_dir(
+        &desktop,
+        data_dir,
+        &exe,
+        is_hibernate_available(),
+        selected_ids,
+    )
+}
+
+pub fn remove_single_shortcut_in_dir(
+    desktop: &Path,
+    data_dir: &Path,
+    exe: &Path,
+    hib: bool,
+    id: &str,
+) -> Result<ShortcutsStatus, String> {
+    let specs = build_shortcut_specs(exe);
     let Some(spec) = specs.iter().find(|s| s.id == id) else {
         return Err(format!("Unknown shortcut id: {}", id));
     };
@@ -335,7 +349,7 @@ pub fn remove_single_shortcut(data_dir: &Path, id: &str) -> Result<ShortcutsStat
         fs::remove_file(&lnk).map_err(|e| format!("Failed to remove {}: {}", spec.file_name, e))?;
     }
 
-    let status = get_shortcuts_status(data_dir)?;
+    let status = get_shortcuts_status_in_dir(desktop, exe, hib)?;
     if status.installed_count == 0 {
         let icon_dir = data_dir.join("icons");
         if icon_dir.exists() {
@@ -345,11 +359,19 @@ pub fn remove_single_shortcut(data_dir: &Path, id: &str) -> Result<ShortcutsStat
     Ok(status)
 }
 
-/// Removes all managed shortcuts owned by Power Timer. Never removes non-app shortcuts.
-pub fn remove_quick_shortcuts(data_dir: &Path) -> Result<ShortcutsStatus, String> {
+pub fn remove_single_shortcut(data_dir: &Path, id: &str) -> Result<ShortcutsStatus, String> {
     let desktop = resolve_desktop_dir()?;
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("CountdownTimer.exe"));
-    for spec in build_shortcut_specs(&exe) {
+    remove_single_shortcut_in_dir(&desktop, data_dir, &exe, is_hibernate_available(), id)
+}
+
+pub fn remove_quick_shortcuts_in_dir(
+    desktop: &Path,
+    data_dir: &Path,
+    exe: &Path,
+    hib: bool,
+) -> Result<ShortcutsStatus, String> {
+    for spec in build_shortcut_specs(exe) {
         let lnk = desktop.join(spec.file_name);
         if lnk.exists() && is_managed_shortcut(&lnk) {
             let _ = fs::remove_file(&lnk);
@@ -359,7 +381,13 @@ pub fn remove_quick_shortcuts(data_dir: &Path) -> Result<ShortcutsStatus, String
     if icon_dir.exists() {
         let _ = fs::remove_dir_all(&icon_dir);
     }
-    get_shortcuts_status(data_dir)
+    get_shortcuts_status_in_dir(desktop, exe, hib)
+}
+
+pub fn remove_quick_shortcuts(data_dir: &Path) -> Result<ShortcutsStatus, String> {
+    let desktop = resolve_desktop_dir()?;
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("CountdownTimer.exe"));
+    remove_quick_shortcuts_in_dir(&desktop, data_dir, &exe, is_hibernate_available())
 }
 
 /// Opens Desktop folder in Windows Explorer so user can right-click -> Pin to taskbar manually.
@@ -416,5 +444,82 @@ mod tests {
         let sched = specs.iter().find(|s| s.id == "schedule").unwrap();
         assert_eq!(sched.target_path, r"C:\Tools\CountdownTimer.exe");
         assert!(sched.arguments.is_empty());
+    }
+
+    #[test]
+    fn t18_shortcut_manager_e2e_idempotency_hibernate_skip_and_external_guard() {
+        let base = std::env::temp_dir().join(format!("ct_shortcut_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let desktop = base.join("desktop");
+        let data = base.join("data");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let exe = PathBuf::from(r"C:\Tools\CountdownTimer.exe");
+
+        // 1. Create shutdown + hibernate when hibernate=false -> ONLY shutdown created
+        let st1 = apply_quick_shortcuts_in_dir(
+            &desktop,
+            &data,
+            &exe,
+            false,
+            &["shutdown".to_string(), "hibernate".to_string()],
+        )
+        .unwrap();
+        assert_eq!(st1.installed_count, 1);
+        assert!(desktop.join("Power Timer - Shutdown.lnk").exists());
+        assert!(!desktop.join("Power Timer - Hibernate.lnk").exists());
+
+        // 2. Idempotency: applying again produces 0 duplicates
+        let st2 = apply_quick_shortcuts_in_dir(
+            &desktop,
+            &data,
+            &exe,
+            true,
+            &["shutdown".to_string(), "hibernate".to_string()],
+        )
+        .unwrap();
+        assert_eq!(st2.installed_count, 2);
+        let lnk_count = fs::read_dir(&desktop).unwrap().count();
+        assert_eq!(lnk_count, 2);
+
+        // 3. External non-app shortcut protection: create foreign `.lnk` with same name as Restart
+        let foreign_lnk = desktop.join("Power Timer - Restart.lnk");
+        let ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{}'); $s.TargetPath = 'C:\\Windows\\notepad.exe'; $s.Description = 'User Custom Shortcut'; $s.Save()",
+            ps_escape(&foreign_lnk.to_string_lossy())
+        );
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .status()
+            .unwrap();
+        assert!(foreign_lnk.exists());
+
+        // Must refuse to overwrite foreign shortcut
+        assert!(apply_quick_shortcuts_in_dir(
+            &desktop,
+            &data,
+            &exe,
+            true,
+            &["restart".to_string()]
+        )
+        .is_err());
+
+        // Must refuse to delete foreign shortcut individually
+        assert!(remove_single_shortcut_in_dir(&desktop, &data, &exe, true, "restart").is_err());
+        assert!(foreign_lnk.exists());
+
+        // Remove single managed shortcut (shutdown)
+        let st3 = remove_single_shortcut_in_dir(&desktop, &data, &exe, true, "shutdown").unwrap();
+        assert_eq!(st3.installed_count, 1);
+        assert!(!desktop.join("Power Timer - Shutdown.lnk").exists());
+        assert!(desktop.join("Power Timer - Hibernate.lnk").exists());
+
+        // Remove all managed shortcuts -> hibernate deleted, foreign restart STILL untouched!
+        let st4 = remove_quick_shortcuts_in_dir(&desktop, &data, &exe, true).unwrap();
+        assert_eq!(st4.installed_count, 0);
+        assert!(!desktop.join("Power Timer - Hibernate.lnk").exists());
+        assert!(foreign_lnk.exists(), "Foreign non-app shortcut must survive Remove All");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,7 +1,9 @@
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -12,8 +14,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const GITHUB_LATEST_API: &str =
     "https://api.github.com/repos/caonguyenthanhan/countdown-timer/releases/latest";
+const OFFICIAL_RELEASE_PREFIX: &str =
+    "https://github.com/caonguyenthanhan/countdown-timer/releases/download/";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "CountdownTimer";
+
+/// Pinned 32-byte Ed25519 release signing public key (matches private seed stored offline / GitHub Secret).
+/// Every release `SHA256SUMS.txt` MUST carry a valid detached `SHA256SUMS.txt.sig` verified by this key.
+pub const PINNED_RELEASE_PUBKEY_HEX: &str =
+    "96e723a0ecb46bed1912d03aa0b87f1e8274a5d212d908658dfbc0eb4f229b48";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemInfo {
@@ -31,6 +40,7 @@ pub struct UpdateInfo {
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
     pub checksums_url: Option<String>,
+    pub signature_url: Option<String>,
     pub release_url: String,
 }
 
@@ -45,6 +55,21 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+}
+
+pub fn decode_hex(hex_str: &str) -> Result<Vec<u8>, String> {
+    let s = hex_str.trim();
+    if s.len() % 2 != 0 {
+        return Err("Invalid hex length".to_string());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let pair = std::str::from_utf8(&bytes[i..i + 2]).map_err(|e| e.to_string())?;
+        let val = u8::from_str_radix(pair, 16).map_err(|_| "Invalid hex digit".to_string())?;
+        out.push(val);
+    }
+    Ok(out)
 }
 
 pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
@@ -77,6 +102,149 @@ pub fn extract_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Optio
         }
     }
     None
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+pub fn validate_official_release_urls(
+    download_url: &str,
+    checksums_url: &str,
+    signature_url: &str,
+) -> Result<(), String> {
+    for (label, url) in [
+        ("download_url", download_url),
+        ("checksums_url", checksums_url),
+        ("signature_url", signature_url),
+    ] {
+        if !url.starts_with(OFFICIAL_RELEASE_PREFIX) {
+            return Err(format!(
+                "Update rejected: {} must originate from {}",
+                label, OFFICIAL_RELEASE_PREFIX
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Cryptographically verifies a release update payload (fail-closed):
+/// 1. Strict Ed25519 signature verification over exact `checksums_bytes` using pinned public key.
+/// 2. Lookup expected SHA-256 for `asset_name` inside the verified checksums manifest.
+/// 3. Windows PE header sanity check (`MZ`).
+/// 4. Exact SHA-256 verification of `exe_bytes`.
+pub fn verify_signed_update_payload(
+    pubkey_hex: &str,
+    checksums_bytes: &[u8],
+    sig_hex: &str,
+    asset_name: &str,
+    exe_bytes: &[u8],
+) -> Result<String, String> {
+    let pub_raw = decode_hex(pubkey_hex)
+        .map_err(|e| format!("Invalid pinned public key encoding: {}", e))?;
+    let pub_arr: [u8; 32] = pub_raw
+        .try_into()
+        .map_err(|_| "Pinned public key must be 32 bytes".to_string())?;
+    let verifying_key = VerifyingKey::from_bytes(&pub_arr)
+        .map_err(|e| format!("Invalid Ed25519 verifying key: {}", e))?;
+
+    let sig_raw = decode_hex(sig_hex)
+        .map_err(|e| format!("Invalid signature hex encoding: {}", e))?;
+    let sig_arr: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| "Ed25519 signature must be exactly 64 bytes (128 hex chars)".to_string())?;
+    let signature = Signature::from_bytes(&sig_arr);
+
+    verifying_key
+        .verify_strict(checksums_bytes, &signature)
+        .map_err(|_| {
+            "Ed25519 digital signature verification FAILED — update rejected!".to_string()
+        })?;
+
+    let checksums_text = std::str::from_utf8(checksums_bytes)
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
+    let expected_hash = extract_sha256_for_asset(checksums_text, asset_name)
+        .ok_or_else(|| format!("No SHA-256 entry found in signed manifest for {}", asset_name))?;
+
+    if exe_bytes.len() < 64 || &exe_bytes[0..2] != b"MZ" {
+        return Err("Downloaded payload is not a valid Windows PE executable — update rejected".to_string());
+    }
+
+    let actual_hash = sha256_hex(exe_bytes);
+    if actual_hash != expected_hash {
+        return Err(format!(
+            "SHA-256 mismatch! Expected {}, got {} — update rejected.",
+            expected_hash, actual_hash
+        ));
+    }
+
+    Ok(actual_hash)
+}
+
+/// Generates a transactional Windows swap & automatic rollback script.
+/// - Waits up to 15s for `wait_pid` to exit (bounded, never infinite).
+/// - Creates `<target>.bak` backup before touching `<target>`.
+/// - Attempts `move /Y <staged> <target>`.
+/// - On ANY move/verification failure, restores `<target>.bak` -> `<target>` (rollback), cleans `<staged>`, and optionally relaunches.
+pub fn build_transactional_swap_script(
+    wait_pid: Option<u32>,
+    staged_exe: &Path,
+    target_exe: &Path,
+    backup_exe: &Path,
+    relaunch: bool,
+) -> String {
+    let wait_block = if let Some(pid) = wait_pid {
+        format!(
+            "set /a retries=0\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  set /a retries+=1\r\n  if !retries! GTR 15 goto fail_abort\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\n",
+            pid = pid
+        )
+    } else {
+        String::new()
+    };
+
+    let relaunch_ok = if relaunch {
+        format!("start \"\" \"{}\"\r\n", target_exe.display())
+    } else {
+        String::new()
+    };
+
+    let relaunch_rb = if relaunch {
+        format!("start \"\" \"{}\"\r\n", target_exe.display())
+    } else {
+        String::new()
+    };
+
+    format!(
+        "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{wait_block}if not exist \"{staged}\" goto fail_abort\r\ncopy /Y \"{target}\" \"{backup}\" >NUL\r\nif errorlevel 1 goto fail_abort\r\nmove /Y \"{staged}\" \"{target}\" >NUL\r\nif errorlevel 1 goto rollback\r\nif not exist \"{target}\" goto rollback\r\nfor %%A in (\"{target}\") do if %%~zA EQU 0 goto rollback\r\n{relaunch_ok}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 0\r\n:rollback\r\nif exist \"{backup}\" copy /Y \"{backup}\" \"{target}\" >NUL\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n{relaunch_rb}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 2\r\n:fail_abort\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 1\r\n",
+        wait_block = wait_block,
+        staged = staged_exe.display(),
+        target = target_exe.display(),
+        backup = backup_exe.display(),
+        relaunch_ok = relaunch_ok,
+        relaunch_rb = relaunch_rb,
+    )
+}
+
+/// Removes `.bak` and `.update.exe` artifacts left beside the running executable after a healthy update.
+pub fn cleanup_post_update_artifacts() {
+    if let Ok(exe) = std::env::current_exe() {
+        let bak = exe.with_extension("exe.bak");
+        if bak.exists() {
+            let _ = fs::remove_file(bak);
+        }
+        if let Some(dir) = exe.parent() {
+            let staged = dir.join("CountdownTimer.update.exe");
+            if staged.exists() {
+                let _ = fs::remove_file(staged);
+            }
+        }
+    }
 }
 
 pub fn is_startup_enabled() -> bool {
@@ -128,7 +296,7 @@ pub fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
 
 pub fn check_github_update(current_version: &str) -> Result<UpdateInfo, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("CountdownTimer-Updater/2.0")
+        .user_agent("CountdownTimer-Updater/2.0.1")
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
@@ -157,6 +325,10 @@ pub fn check_github_update(current_version: &str) -> Result<UpdateInfo, String> 
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+    let sig_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"));
 
     Ok(UpdateInfo {
         current_version: current_version.to_string(),
@@ -165,42 +337,47 @@ pub fn check_github_update(current_version: &str) -> Result<UpdateInfo, String> 
         asset_name: exe_asset.map(|a| a.name.clone()),
         download_url: exe_asset.map(|a| a.browser_download_url.clone()),
         checksums_url: checksum_asset.map(|a| a.browser_download_url.clone()),
+        signature_url: sig_asset.map(|a| a.browser_download_url.clone()),
         release_url: release.html_url,
     })
 }
 
-/// Downloads the release EXE + SHA256SUMS.txt, verifies SHA-256 strictly,
-/// and stages an atomic self-replacement batch helper that swaps the EXE once this PID exits.
+/// Downloads release EXE + SHA256SUMS.txt + SHA256SUMS.txt.sig,
+/// verifies Ed25519 digital signature + PE header + SHA-256 strictly,
+/// then stages transactional EXE swap with `.bak` rollback safety.
 pub fn download_verify_and_stage_update(
     download_url: &str,
     checksums_url: &str,
+    signature_url: &str,
     asset_name: &str,
 ) -> Result<(), String> {
-    if !download_url.starts_with("https://github.com/caonguyenthanhan/countdown-timer/")
-        || !checksums_url.starts_with("https://github.com/caonguyenthanhan/countdown-timer/")
-    {
-        return Err("Update URL rejected: must originate from official repository".to_string());
-    }
+    validate_official_release_urls(download_url, checksums_url, signature_url)?;
 
     let client = reqwest::blocking::Client::builder()
-        .user_agent("CountdownTimer-Updater/2.0")
+        .user_agent("CountdownTimer-Updater/2.0.1")
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
 
-    let checksums_text = client
+    let checksums_bytes = client
         .get(checksums_url)
         .send()
         .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?
         .error_for_status()
         .map_err(|e| format!("SHA256SUMS.txt HTTP error: {}", e))?
-        .text()
+        .bytes()
         .map_err(|e| format!("Failed reading SHA256SUMS.txt: {}", e))?;
 
-    let expected_hash = extract_sha256_for_asset(&checksums_text, asset_name)
-        .ok_or_else(|| format!("No SHA-256 entry found for {}", asset_name))?;
+    let sig_hex = client
+        .get(signature_url)
+        .send()
+        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt.sig: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("SHA256SUMS.txt.sig HTTP error: {}", e))?
+        .text()
+        .map_err(|e| format!("Failed reading SHA256SUMS.txt.sig: {}", e))?;
 
-    let bytes = client
+    let exe_bytes = client
         .get(download_url)
         .send()
         .map_err(|e| format!("Failed to download update binary: {}", e))?
@@ -209,16 +386,14 @@ pub fn download_verify_and_stage_update(
         .bytes()
         .map_err(|e| format!("Failed reading update binary: {}", e))?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let actual_hash: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
-
-    if actual_hash != expected_hash {
-        return Err(format!(
-            "SHA-256 mismatch! Expected {}, got {} — update aborted.",
-            expected_hash, actual_hash
-        ));
-    }
+    // Strict fail-closed Ed25519 + PE + SHA-256 verification before touching disk
+    verify_signed_update_payload(
+        PINNED_RELEASE_PUBKEY_HEX,
+        &checksums_bytes,
+        &sig_hex,
+        asset_name,
+        &exe_bytes,
+    )?;
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {}", e))?;
@@ -226,17 +401,21 @@ pub fn download_verify_and_stage_update(
         .parent()
         .ok_or_else(|| "Cannot resolve exe directory".to_string())?;
     let staged_exe = exe_dir.join("CountdownTimer.update.exe");
+    let backup_exe = current_exe.with_extension("exe.bak");
+
     let mut f = fs::File::create(&staged_exe).map_err(|e| e.to_string())?;
-    f.write_all(&bytes).map_err(|e| e.to_string())?;
+    f.write_all(&exe_bytes).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
     drop(f);
 
     let pid = std::process::id();
     let updater_cmd = std::env::temp_dir().join(format!("ct_swap_{}.cmd", pid));
-    let script = format!(
-        "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\nmove /Y \"{staged}\" \"{target}\" >NUL\r\nstart \"\" \"{target}\"\r\ndel \"%~f0\" >NUL 2>&1\r\n",
-        pid = pid,
-        staged = staged_exe.display(),
-        target = current_exe.display()
+    let script = build_transactional_swap_script(
+        Some(pid),
+        &staged_exe,
+        &current_exe,
+        &backup_exe,
+        true,
     );
     fs::write(&updater_cmd, script).map_err(|e| e.to_string())?;
 
@@ -253,19 +432,160 @@ pub fn download_verify_and_stage_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
 
     #[test]
     fn t13_semver_and_sha256_parsing() {
         assert!(is_newer_version("2.0.0", "2.0.1"));
         assert!(is_newer_version("2.0.0", "2.1.0"));
-        assert!(!is_newer_version("2.0.0", "2.0.0"));
+        assert!(!is_newer_version("2.0.1", "2.0.1"));
         assert!(!is_newer_version("2.1.0", "2.0.9"));
 
-        let sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  CountdownTimer-v2.0.0-win-x64.exe\n";
+        let sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  CountdownTimer-v2.0.1-win-x64.exe\n";
         assert_eq!(
-            extract_sha256_for_asset(sums, "CountdownTimer-v2.0.0-win-x64.exe").as_deref(),
+            extract_sha256_for_asset(sums, "CountdownTimer-v2.0.1-win-x64.exe").as_deref(),
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
         assert_eq!(extract_sha256_for_asset(sums, "other.exe"), None);
+    }
+
+    #[test]
+    fn t16_ed25519_signed_update_accepts_valid_and_rejects_tampered_inputs() {
+        // Verify pinned production pubkey is a valid 32-byte Ed25519 key
+        let pinned_bytes = decode_hex(PINNED_RELEASE_PUBKEY_HEX).unwrap();
+        let pinned_arr: [u8; 32] = pinned_bytes.try_into().unwrap();
+        assert!(VerifyingKey::from_bytes(&pinned_arr).is_ok());
+
+        // Test keypair
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pub_hex = to_hex(sk.verifying_key().as_bytes());
+        let wrong_sk = SigningKey::from_bytes(&[9u8; 32]);
+
+        let mut valid_exe = vec![b'M', b'Z'];
+        valid_exe.extend_from_slice(&[0x90u8; 128]);
+        let exe_hash = sha256_hex(&valid_exe);
+        let asset = "CountdownTimer-v2.0.1-win-x64.exe";
+        let manifest = format!("{}  {}\n", exe_hash, asset);
+        let sig_hex = to_hex(&sk.sign(manifest.as_bytes()).to_bytes());
+
+        // 1. Valid signed payload -> ACCEPTED
+        let ok = verify_signed_update_payload(
+            &pub_hex,
+            manifest.as_bytes(),
+            &sig_hex,
+            asset,
+            &valid_exe,
+        );
+        assert_eq!(ok.unwrap(), exe_hash);
+
+        // 2. Signed by wrong private key -> REJECTED
+        let wrong_sig = to_hex(&wrong_sk.sign(manifest.as_bytes()).to_bytes());
+        assert!(verify_signed_update_payload(
+            &pub_hex,
+            manifest.as_bytes(),
+            &wrong_sig,
+            asset,
+            &valid_exe
+        )
+        .is_err());
+
+        // 3. Tampered manifest -> REJECTED
+        let tampered_manifest = format!("{}  {}\n", "0".repeat(64), asset);
+        assert!(verify_signed_update_payload(
+            &pub_hex,
+            tampered_manifest.as_bytes(),
+            &sig_hex,
+            asset,
+            &valid_exe
+        )
+        .is_err());
+
+        // 4. Tampered EXE bytes -> REJECTED
+        let mut tampered_exe = valid_exe.clone();
+        tampered_exe[10] ^= 0xFF;
+        assert!(verify_signed_update_payload(
+            &pub_hex,
+            manifest.as_bytes(),
+            &sig_hex,
+            asset,
+            &tampered_exe
+        )
+        .is_err());
+
+        // 5. Non-PE payload even if signed -> REJECTED
+        let non_pe = vec![0x00u8; 128];
+        let non_pe_manifest = format!("{}  {}\n", sha256_hex(&non_pe), asset);
+        let non_pe_sig = to_hex(&sk.sign(non_pe_manifest.as_bytes()).to_bytes());
+        assert!(verify_signed_update_payload(
+            &pub_hex,
+            non_pe_manifest.as_bytes(),
+            &non_pe_sig,
+            asset,
+            &non_pe
+        )
+        .is_err());
+
+        // 6. Non-official URL -> REJECTED
+        assert!(validate_official_release_urls(
+            "https://evil.example/app.exe",
+            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.1/SHA256SUMS.txt",
+            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.1/SHA256SUMS.txt.sig",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn t17_transactional_exe_swap_and_rollback_on_failure() {
+        let dir = std::env::temp_dir().join(format!("ct_swap_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("CountdownTimer.exe");
+        let staged = dir.join("CountdownTimer.update.exe");
+        let backup = dir.join("CountdownTimer.exe.bak");
+
+        // Case A: Successful swap v1 -> v2 with backup preserved
+        fs::write(&target, b"MZ_OLD_V1_BINARY_PAYLOAD").unwrap();
+        fs::write(&staged, b"MZ_NEW_V2_BINARY_PAYLOAD").unwrap();
+        let cmd_ok = dir.join("swap_ok.cmd");
+        fs::write(
+            &cmd_ok,
+            build_transactional_swap_script(None, &staged, &target, &backup, false),
+        )
+        .unwrap();
+        let status = Command::new("cmd.exe")
+            .args(["/C", &cmd_ok.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "Swap script should succeed");
+        assert_eq!(fs::read(&target).unwrap(), b"MZ_NEW_V2_BINARY_PAYLOAD");
+        assert_eq!(fs::read(&backup).unwrap(), b"MZ_OLD_V1_BINARY_PAYLOAD");
+        assert!(!staged.exists());
+
+        // Case B: Zero-byte corrupt staged file triggers ROLLBACK to original v2 payload
+        fs::write(&staged, b"").unwrap();
+        let cmd_rb = dir.join("swap_rb.cmd");
+        fs::write(
+            &cmd_rb,
+            build_transactional_swap_script(None, &staged, &target, &backup, false),
+        )
+        .unwrap();
+        let rb_status = Command::new("cmd.exe")
+            .args(["/C", &cmd_rb.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert_eq!(rb_status.code(), Some(2), "Corrupt staged file must trigger rollback exit 2");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"MZ_NEW_V2_BINARY_PAYLOAD",
+            "Rollback MUST restore previous healthy EXE intact"
+        );
+        assert!(!staged.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

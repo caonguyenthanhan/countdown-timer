@@ -207,6 +207,12 @@ impl TimerEngine {
         if self.status == TimerStatus::Executing {
             return Err("Cannot schedule while a power action is executing".to_string());
         }
+        if self.is_active() {
+            return Err(
+                "An active schedule is already running. Cancel it before scheduling a new one."
+                    .to_string(),
+            );
+        }
 
         let effective_force = force.unwrap_or(self.preferences.force_shutdown);
         let dur_ms = duration_seconds * 1000;
@@ -294,6 +300,12 @@ impl TimerEngine {
         }
         if self.status == TimerStatus::Executing {
             return Err("Cannot schedule while a power action is executing".to_string());
+        }
+        if self.is_active() {
+            return Err(
+                "An active schedule is already running. Cancel it before scheduling a new one."
+                    .to_string(),
+            );
         }
 
         let effective_force = force.unwrap_or(self.preferences.force_shutdown);
@@ -730,6 +742,39 @@ mod tests {
         let cancelled = engine2.cancel();
         assert_eq!(cancelled.status, TimerStatus::Idle);
         assert_eq!(cancelled.notice.unwrap().kind, NoticeKind::Cancelled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t15_rejects_conflicting_second_schedule_while_active() {
+        let (store, dir) = temp_store();
+        let mut engine = TimerEngine::new(store);
+        let base_mono = Instant::now();
+        let base_wall = 1_700_000_000_000i64;
+
+        engine
+            .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
+            .unwrap();
+
+        // Attempting a second duration or exact-time schedule MUST be rejected
+        assert!(engine
+            .schedule_duration_at(PowerAction::Restart, 300, None, base_mono, base_wall)
+            .is_err());
+        assert!(engine
+            .schedule_exact_epoch_at(
+                PowerAction::Sleep,
+                base_wall + 120_000,
+                None,
+                base_mono,
+                base_wall
+            )
+            .is_err());
+
+        // Original schedule must remain intact
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, TimerStatus::Scheduled);
+        assert_eq!(snap.action, PowerAction::Shutdown);
+        assert_eq!(snap.remaining_ms, 600_000);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

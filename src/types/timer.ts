@@ -77,6 +77,7 @@ export interface UpdateInfo {
   asset_name: string | null;
   download_url: string | null;
   checksums_url: string | null;
+  signature_url: string | null;
   release_url: string;
 }
 
