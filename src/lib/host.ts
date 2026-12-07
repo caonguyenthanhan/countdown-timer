@@ -224,6 +224,7 @@ export const host = {
         asset_name: null,
         download_url: null,
         checksums_url: null,
+        signature_url: null,
         release_url: "https://github.com/caonguyenthanhan/countdown-timer/releases",
       };
     }
@@ -234,11 +235,17 @@ export const host = {
   async applyVerifiedUpdate(
     downloadUrl: string,
     checksumsUrl: string,
+    signatureUrl: string,
     assetName: string
   ): Promise<void> {
     if (!isTauriRuntime()) return;
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("apply_verified_update", { downloadUrl, checksumsUrl, assetName });
+    await invoke("apply_verified_update", {
+      downloadUrl,
+      checksumsUrl,
+      signatureUrl,
+      assetName,
+    });
   },
 
   async uninstallAndCleanExit(): Promise<void> {

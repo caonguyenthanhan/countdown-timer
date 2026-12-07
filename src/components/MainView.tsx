@@ -627,6 +627,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
               {updateInfo?.update_available &&
                 updateInfo.download_url &&
                 updateInfo.checksums_url &&
+                updateInfo.signature_url &&
                 updateInfo.asset_name && (
                   <button
                     type="button"
@@ -637,6 +638,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
                         await host.applyVerifiedUpdate(
                           updateInfo.download_url!,
                           updateInfo.checksums_url!,
+                          updateInfo.signature_url!,
                           updateInfo.asset_name!
                         );
                       } catch (err) {
@@ -913,7 +915,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
           <Clock className="w-3.5 h-3.5" />
           {nowClock}
         </span>
-        <span>v2.0.0 • {t(lang, "offlineFooter")}</span>
+        <span>v2.0.1 • {t(lang, "offlineFooter")}</span>
       </footer>
 
       {/* Confirmation Dialog */}

@@ -1,24 +1,24 @@
-name: Release Countdown Timer Portable EXE
+name: Release Countdown Timer Portable EXE (Signed)
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g., v2.0.0)"
+        description: "Release tag (e.g., v2.0.1) — ONLY run after Owner Acceptance"
         required: true
         type: string
       draft:
-        description: "Create as Draft release"
+        description: "Create as Draft release (recommended)"
         required: true
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
 
 jobs:
   build-and-release:
-    name: Verify & Build Portable Windows EXE
+    name: Verify, Build & Ed25519-Sign Portable Windows EXE
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,25 +27,30 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
       - run: npm ci
       - run: npm run check
       - run: npm test
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: npm run tauri build
-      - name: Prepare Portable Asset & SHA256SUMS.txt
+      - name: Sign & Verify Portable Asset (Ed25519 + SHA256SUMS)
         shell: pwsh
+        env:
+          POWER_TIMER_SIGNING_PRIVATE_KEY: ${{ secrets.POWER_TIMER_SIGNING_PRIVATE_KEY }}
         run: |
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $asset = "CountdownTimer-${{ inputs.tag }}-win-x64.exe"
-          Copy-Item "src-tauri/target/release/countdown-timer.exe" "release-assets/$asset"
-          $hash = (Get-FileHash "release-assets/$asset" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $asset" | Out-File -Encoding ascii -NoNewline "release-assets/SHA256SUMS.txt"
+          python scripts/sign-release.py sign --exe "src-tauri/target/release/countdown-timer.exe" --asset-name $asset --out-dir release-assets
+          python scripts/sign-release.py verify --dir release-assets --asset-name $asset
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
-          name: "Power Timer ${{ inputs.tag }} (Portable Windows EXE)"
+          name: "Power Timer ${{ inputs.tag }} (Signed Portable Windows EXE)"
           draft: ${{ inputs.draft }}
           files: |
             release-assets/*.exe
             release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt.sig

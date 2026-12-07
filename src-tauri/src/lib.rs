@@ -11,7 +11,7 @@ use std::time::Duration;
 use system::{SystemInfo, UpdateInfo};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use timer::{TickEffect, TimerEngine, TimerSnapshot, TimerStatus};
 
 pub struct AppState {
@@ -55,29 +55,52 @@ fn show_main(app: &AppHandle) {
 
 fn toggle_mini(app: &AppHandle) -> bool {
     if let Some(win) = app.get_webview_window("mini") {
-        let visible = win.is_visible().unwrap_or(false);
-        if visible {
-            let _ = win.hide();
-            false
-        } else {
-            let _ = win.show();
-            let _ = win.set_focus();
-            true
-        }
-    } else {
+        let _ = win.destroy();
         false
+    } else {
+        let built = WebviewWindowBuilder::new(
+            app,
+            "mini",
+            WebviewUrl::App("index.html?window=mini".into()),
+        )
+        .title("Countdown Mini")
+        .inner_size(268.0, 84.0)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(true)
+        .build();
+        built.is_ok()
+    }
+}
+
+fn prepare_clean_shutdown(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let was_active = state
+        .engine
+        .lock()
+        .map(|mut eng| {
+            let active = eng.is_active();
+            if active {
+                let _ = eng.cancel();
+            }
+            active
+        })
+        .unwrap_or(false);
+    if was_active {
+        let _ = state.executor.cancel_os_shutdown();
+    }
+    if let Some(mini) = app.get_webview_window("mini") {
+        let _ = mini.destroy();
+    }
+    if let Some(tray) = app.remove_tray_by_id("main-tray") {
+        drop(tray);
     }
 }
 
 fn clean_exit(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let _ = state.executor.cancel_os_shutdown();
-    if let Ok(mut eng) = state.engine.lock() {
-        let _ = eng.cancel();
-    };
-    if let Some(mini) = app.get_webview_window("mini") {
-        let _ = mini.close();
-    }
+    prepare_clean_shutdown(app);
     app.exit(0);
 }
 
@@ -113,9 +136,15 @@ fn apply_verified_update(
     app: AppHandle,
     download_url: String,
     checksums_url: String,
+    signature_url: String,
     asset_name: String,
 ) -> Result<(), String> {
-    system::download_verify_and_stage_update(&download_url, &checksums_url, &asset_name)?;
+    system::download_verify_and_stage_update(
+        &download_url,
+        &checksums_url,
+        &signature_url,
+        &asset_name,
+    )?;
     clean_exit(&app);
     Ok(())
 }
@@ -129,9 +158,7 @@ fn uninstall_and_clean_exit(app: AppHandle, state: State<'_, AppState>) -> Resul
         let _ = engine.cancel();
         engine.wipe_all_data()?;
     }
-    if let Some(mini) = app.get_webview_window("mini") {
-        let _ = mini.close();
-    }
+    prepare_clean_shutdown(&app);
     app.exit(0);
     Ok(())
 }
@@ -405,6 +432,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    system::cleanup_post_update_artifacts();
     let store = PersistenceStore::new_resolved();
     let engine = Arc::new(Mutex::new(TimerEngine::new(store)));
     let executor: Arc<dyn PowerExecutor> = Arc::new(WindowsPowerExecutor);
@@ -435,11 +463,11 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        clean_exit(window.app_handle());
+                        // Do NOT call main.destroy() re-entrantly inside CloseRequested!
+                        // Tear down mini + tray and allow the default window close to exit the event loop cleanly.
+                        prepare_clean_shutdown(window.app_handle());
+                        window.app_handle().exit(0);
                     }
-                } else if window.label() == "mini" {
-                    api.prevent_close();
-                    let _ = window.hide();
                 }
             }
         })
