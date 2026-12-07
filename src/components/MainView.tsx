@@ -927,7 +927,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
           <Clock className="w-3.5 h-3.5" />
           {nowClock}
         </span>
-        <span>v2.0.2 • {t(lang, "offlineFooter")}</span>
+        <span>v2.0.3 • {t(lang, "offlineFooter")}</span>
       </footer>
 
       {/* Confirmation Dialog */}

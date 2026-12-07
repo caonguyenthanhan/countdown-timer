@@ -58,7 +58,24 @@ fn broadcast_state(app: &AppHandle, snapshot: &TimerSnapshot) {
     }
 }
 
-fn show_main(app: &AppHandle) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiniCloseAction {
+    ExitApp,
+    HideToTray,
+    RestoreMain,
+}
+
+fn decide_mini_close_action(is_active: bool, minimize_to_tray: bool) -> MiniCloseAction {
+    if !is_active {
+        MiniCloseAction::ExitApp
+    } else if minimize_to_tray {
+        MiniCloseAction::HideToTray
+    } else {
+        MiniCloseAction::RestoreMain
+    }
+}
+
+fn show_main_only(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -66,8 +83,17 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// Enforces `mini XOR full`: showing Main always closes Mini first.
+fn show_main(app: &AppHandle) {
+    if let Some(mini) = app.get_webview_window("mini") {
+        let _ = mini.destroy();
+    }
+    show_main_only(app);
+}
+
 /// Must ONLY be called off the main / WebView2 IPC thread (via `spawn_blocking`)
 /// to prevent Windows WebView2 re-entrant creation deadlocks (wry#583).
+/// Enforces `mini XOR full`: opening Mini hides Main; toggling off Mini restores Main.
 fn toggle_mini_off_thread(app: &AppHandle) -> Result<bool, String> {
     let state = app.state::<AppState>();
     let _guard = state
@@ -77,6 +103,7 @@ fn toggle_mini_off_thread(app: &AppHandle) -> Result<bool, String> {
 
     if let Some(win) = app.get_webview_window("mini") {
         let _ = win.destroy();
+        show_main_only(app);
         Ok(false)
     } else {
         let theme = state
@@ -94,9 +121,14 @@ fn toggle_mini_off_thread(app: &AppHandle) -> Result<bool, String> {
             .always_on_top(true)
             .skip_taskbar(true)
             .visible(true)
+            .focused(true)
             .background_color(bg)
             .build()
             .map_err(|e| format!("Failed to create mini window: {}", e))?;
+
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
         Ok(true)
     }
 }
@@ -107,13 +139,44 @@ fn close_mini_off_thread(app: &AppHandle) -> Result<(), String> {
         .mini_op_lock
         .lock()
         .map_err(|_| "Mini window lock poisoned".to_string())?;
-    if let Some(win) = app.get_webview_window("mini") {
-        let _ = win.destroy();
+
+    let action = state
+        .engine
+        .lock()
+        .map(|e| decide_mini_close_action(e.is_active(), e.preferences().minimize_to_tray))
+        .unwrap_or(MiniCloseAction::ExitApp);
+
+    match action {
+        MiniCloseAction::ExitApp => {
+            prepare_clean_shutdown(app, true);
+            app.exit(0);
+        }
+        MiniCloseAction::HideToTray => {
+            if let Some(win) = app.get_webview_window("mini") {
+                let _ = win.destroy();
+            }
+        }
+        MiniCloseAction::RestoreMain => {
+            if let Some(win) = app.get_webview_window("mini") {
+                let _ = win.destroy();
+            }
+            show_main_only(app);
+        }
     }
     Ok(())
 }
 
-fn prepare_clean_shutdown(app: &AppHandle) {
+fn show_main_off_thread(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state
+        .mini_op_lock
+        .lock()
+        .map_err(|_| "Mini window lock poisoned".to_string())?;
+    show_main(app);
+    Ok(())
+}
+
+fn prepare_clean_shutdown(app: &AppHandle, destroy_mini: bool) {
     let state = app.state::<AppState>();
     let was_active = state
         .engine
@@ -129,8 +192,10 @@ fn prepare_clean_shutdown(app: &AppHandle) {
     if was_active {
         let _ = state.executor.cancel_os_shutdown();
     }
-    if let Some(mini) = app.get_webview_window("mini") {
-        let _ = mini.destroy();
+    if destroy_mini {
+        if let Some(mini) = app.get_webview_window("mini") {
+            let _ = mini.destroy();
+        }
     }
     if let Some(tray) = app.remove_tray_by_id("main-tray") {
         drop(tray);
@@ -138,7 +203,7 @@ fn prepare_clean_shutdown(app: &AppHandle) {
 }
 
 fn clean_exit(app: &AppHandle) {
-    prepare_clean_shutdown(app);
+    prepare_clean_shutdown(app, true);
     app.exit(0);
 }
 
@@ -196,7 +261,7 @@ fn uninstall_and_clean_exit(app: AppHandle, state: State<'_, AppState>) -> Resul
         let _ = engine.cancel();
         engine.wipe_all_data()?;
     }
-    prepare_clean_shutdown(&app);
+    prepare_clean_shutdown(&app, true);
     app.exit(0);
     Ok(())
 }
@@ -347,8 +412,10 @@ async fn close_mini_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn show_main_window(app: AppHandle) {
-    show_main(&app);
+async fn show_main_window(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || show_main_off_thread(&app))
+        .await
+        .map_err(|e| format!("Show main task failed: {}", e))?
 }
 
 fn spawn_authoritative_ticker(
@@ -519,8 +586,30 @@ pub fn run() {
                     } else {
                         // Do NOT call main.destroy() re-entrantly inside CloseRequested!
                         // Tear down mini + tray and allow the default window close to exit the event loop cleanly.
-                        prepare_clean_shutdown(window.app_handle());
+                        prepare_clean_shutdown(window.app_handle(), true);
                         window.app_handle().exit(0);
+                    }
+                } else if window.label() == "mini" {
+                    let state = window.state::<AppState>();
+                    let action = state
+                        .engine
+                        .lock()
+                        .map(|e| {
+                            decide_mini_close_action(e.is_active(), e.preferences().minimize_to_tray)
+                        })
+                        .unwrap_or(MiniCloseAction::ExitApp);
+                    match action {
+                        MiniCloseAction::ExitApp => {
+                            // Do NOT call mini.destroy() re-entrantly inside mini's CloseRequested!
+                            prepare_clean_shutdown(window.app_handle(), false);
+                            window.app_handle().exit(0);
+                        }
+                        MiniCloseAction::HideToTray => {
+                            // Let mini close naturally while timer keeps running in System Tray
+                        }
+                        MiniCloseAction::RestoreMain => {
+                            show_main_only(window.app_handle());
+                        }
                     }
                 }
             }
@@ -571,5 +660,13 @@ mod tests {
             mini_background_color("unknown"),
             Color(0x10, 0x16, 0x14, 0xFF)
         );
+    }
+
+    #[test]
+    fn t23_mini_close_action_truth_table() {
+        assert_eq!(decide_mini_close_action(false, true), MiniCloseAction::ExitApp);
+        assert_eq!(decide_mini_close_action(false, false), MiniCloseAction::ExitApp);
+        assert_eq!(decide_mini_close_action(true, true), MiniCloseAction::HideToTray);
+        assert_eq!(decide_mini_close_action(true, false), MiniCloseAction::RestoreMain);
     }
 }
