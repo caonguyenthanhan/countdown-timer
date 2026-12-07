@@ -88,6 +88,61 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+/// Extracts SemVer from release download URL (`/releases/download/vX.Y.Z/...`).
+pub fn extract_version_from_release_url(url: &str) -> Option<(u64, u64, u64)> {
+    let tail = url.strip_prefix(OFFICIAL_RELEASE_PREFIX)?;
+    let tag = tail.split('/').next()?;
+    parse_semver(tag)
+}
+
+/// Extracts SemVer from asset filename (e.g., `CountdownTimer-v2.0.2-win-x64.exe`).
+pub fn extract_version_from_asset_name(asset_name: &str) -> Option<(u64, u64, u64)> {
+    for part in asset_name.split('-') {
+        if let Some(v) = parse_semver(part) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Enforces strict anti-downgrade & anti-replay:
+/// - URL tag version and asset filename version must both be valid SemVer and identical.
+/// - Target version MUST be strictly greater than `current_version`.
+pub fn verify_no_downgrade(
+    current_version: &str,
+    download_url: &str,
+    asset_name: &str,
+) -> Result<(u64, u64, u64), String> {
+    let current = parse_semver(current_version)
+        .ok_or_else(|| format!("Invalid current version: {}", current_version))?;
+    let url_ver = extract_version_from_release_url(download_url).ok_or_else(|| {
+        format!(
+            "Update rejected: cannot parse SemVer tag from URL {}",
+            download_url
+        )
+    })?;
+    let asset_ver = extract_version_from_asset_name(asset_name).ok_or_else(|| {
+        format!(
+            "Update rejected: cannot parse SemVer from asset name {}",
+            asset_name
+        )
+    })?;
+
+    if url_ver != asset_ver {
+        return Err(format!(
+            "Update rejected: URL version {:?} does not match asset version {:?}",
+            url_ver, asset_ver
+        ));
+    }
+    if url_ver <= current {
+        return Err(format!(
+            "Downgrade/replay rejected: target {:?} is not newer than current {:?}",
+            url_ver, current
+        ));
+    }
+    Ok(url_ver)
+}
+
 pub fn extract_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<String> {
     for line in checksums_text.lines() {
         let trimmed = line.trim();
@@ -131,6 +186,16 @@ pub fn validate_official_release_urls(
             ));
         }
     }
+    // Ensure all 3 URLs point to the exact same release tag directory
+    let tag_dl = extract_version_from_release_url(download_url);
+    let tag_sum = extract_version_from_release_url(checksums_url);
+    let tag_sig = extract_version_from_release_url(signature_url);
+    if tag_dl.is_none() || tag_dl != tag_sum || tag_dl != tag_sig {
+        return Err(
+            "Update rejected: download, SHA256SUMS.txt, and SHA256SUMS.txt.sig must belong to the same release tag"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -173,7 +238,9 @@ pub fn verify_signed_update_payload(
         .ok_or_else(|| format!("No SHA-256 entry found in signed manifest for {}", asset_name))?;
 
     if exe_bytes.len() < 64 || &exe_bytes[0..2] != b"MZ" {
-        return Err("Downloaded payload is not a valid Windows PE executable — update rejected".to_string());
+        return Err(
+            "Downloaded payload is not a valid Windows PE executable — update rejected".to_string(),
+        );
     }
 
     let actual_hash = sha256_hex(exe_bytes);
@@ -187,17 +254,21 @@ pub fn verify_signed_update_payload(
     Ok(actual_hash)
 }
 
-/// Generates a transactional Windows swap & automatic rollback script.
+/// Generates a transactional Windows swap + launch-health verification + automatic rollback script.
 /// - Waits up to 15s for `wait_pid` to exit (bounded, never infinite).
 /// - Creates `<target>.bak` backup before touching `<target>`.
-/// - Attempts `move /Y <staged> <target>`.
-/// - On ANY move/verification failure, restores `<target>.bak` -> `<target>` (rollback), cleans `<staged>`, and optionally relaunches.
+/// - Attempts `move /Y <staged> <target>` and verifies non-zero file size.
+/// - When `verify_launch` is true, launches `<target>` via PowerShell and verifies for 1.5s that
+///   it starts without throwing and does not crash with a non-zero exit code.
+/// - On ANY move, size, spawn, or crash failure, restores `<target>.bak` -> `<target>` (rollback),
+///   cleans `<staged>`, optionally relaunches the restored healthy EXE, and exits with code 2.
 pub fn build_transactional_swap_script(
     wait_pid: Option<u32>,
     staged_exe: &Path,
     target_exe: &Path,
     backup_exe: &Path,
-    relaunch: bool,
+    verify_launch: bool,
+    relaunch_on_rollback: bool,
 ) -> String {
     let wait_block = if let Some(pid) = wait_pid {
         format!(
@@ -208,25 +279,29 @@ pub fn build_transactional_swap_script(
         String::new()
     };
 
-    let relaunch_ok = if relaunch {
-        format!("start \"\" \"{}\"\r\n", target_exe.display())
+    let target_ps = target_exe.to_string_lossy().replace('\'', "''");
+    let launch_block = if verify_launch {
+        format!(
+            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"try {{ $p = Start-Process -FilePath '{target_ps}' -PassThru -ErrorAction Stop; Start-Sleep -Milliseconds 1500; $p.Refresh(); if ($p.HasExited -and $p.ExitCode -ne 0) {{ exit 99 }}; exit 0 }} catch {{ exit 98 }}\"\r\nif errorlevel 1 goto rollback\r\n",
+            target_ps = target_ps
+        )
     } else {
         String::new()
     };
 
-    let relaunch_rb = if relaunch {
+    let relaunch_rb = if relaunch_on_rollback {
         format!("start \"\" \"{}\"\r\n", target_exe.display())
     } else {
         String::new()
     };
 
     format!(
-        "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{wait_block}if not exist \"{staged}\" goto fail_abort\r\ncopy /Y \"{target}\" \"{backup}\" >NUL\r\nif errorlevel 1 goto fail_abort\r\nmove /Y \"{staged}\" \"{target}\" >NUL\r\nif errorlevel 1 goto rollback\r\nif not exist \"{target}\" goto rollback\r\nfor %%A in (\"{target}\") do if %%~zA EQU 0 goto rollback\r\n{relaunch_ok}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 0\r\n:rollback\r\nif exist \"{backup}\" copy /Y \"{backup}\" \"{target}\" >NUL\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n{relaunch_rb}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 2\r\n:fail_abort\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 1\r\n",
+        "@echo off\r\nsetlocal EnableDelayedExpansion\r\n{wait_block}if not exist \"{staged}\" goto fail_abort\r\ncopy /Y \"{target}\" \"{backup}\" >NUL\r\nif errorlevel 1 goto fail_abort\r\nmove /Y \"{staged}\" \"{target}\" >NUL\r\nif errorlevel 1 goto rollback\r\nif not exist \"{target}\" goto rollback\r\nfor %%A in (\"{target}\") do if %%~zA EQU 0 goto rollback\r\n{launch_block}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 0\r\n:rollback\r\nif exist \"{backup}\" copy /Y \"{backup}\" \"{target}\" >NUL\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n{relaunch_rb}(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 2\r\n:fail_abort\r\nif exist \"{staged}\" del /F /Q \"{staged}\" >NUL 2>&1\r\n(goto) 2>NUL & del /F /Q \"%~f0\" >NUL 2>&1 & exit /b 1\r\n",
         wait_block = wait_block,
         staged = staged_exe.display(),
         target = target_exe.display(),
         backup = backup_exe.display(),
-        relaunch_ok = relaunch_ok,
+        launch_block = launch_block,
         relaunch_rb = relaunch_rb,
     )
 }
@@ -343,8 +418,8 @@ pub fn check_github_update(current_version: &str) -> Result<UpdateInfo, String> 
 }
 
 /// Downloads release EXE + SHA256SUMS.txt + SHA256SUMS.txt.sig,
-/// verifies Ed25519 digital signature + PE header + SHA-256 strictly,
-/// then stages transactional EXE swap with `.bak` rollback safety.
+/// enforces URL allowlist + strict anti-downgrade + Ed25519 signature + PE header + SHA-256,
+/// then stages transactional EXE swap with launch-health probe & automatic `.bak` rollback.
 pub fn download_verify_and_stage_update(
     download_url: &str,
     checksums_url: &str,
@@ -352,6 +427,7 @@ pub fn download_verify_and_stage_update(
     asset_name: &str,
 ) -> Result<(), String> {
     validate_official_release_urls(download_url, checksums_url, signature_url)?;
+    verify_no_downgrade(env!("CARGO_PKG_VERSION"), download_url, asset_name)?;
 
     let client = reqwest::blocking::Client::builder()
         .user_agent("CountdownTimer-Updater/2.0.1")
@@ -416,6 +492,7 @@ pub fn download_verify_and_stage_update(
         &current_exe,
         &backup_exe,
         true,
+        true,
     );
     fs::write(&updater_cmd, script).map_err(|e| e.to_string())?;
 
@@ -455,12 +532,10 @@ mod tests {
 
     #[test]
     fn t16_ed25519_signed_update_accepts_valid_and_rejects_tampered_inputs() {
-        // Verify pinned production pubkey is a valid 32-byte Ed25519 key
         let pinned_bytes = decode_hex(PINNED_RELEASE_PUBKEY_HEX).unwrap();
         let pinned_arr: [u8; 32] = pinned_bytes.try_into().unwrap();
         assert!(VerifyingKey::from_bytes(&pinned_arr).is_ok());
 
-        // Test keypair
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let pub_hex = to_hex(sk.verifying_key().as_bytes());
         let wrong_sk = SigningKey::from_bytes(&[9u8; 32]);
@@ -468,7 +543,7 @@ mod tests {
         let mut valid_exe = vec![b'M', b'Z'];
         valid_exe.extend_from_slice(&[0x90u8; 128]);
         let exe_hash = sha256_hex(&valid_exe);
-        let asset = "CountdownTimer-v2.0.1-win-x64.exe";
+        let asset = "CountdownTimer-v2.0.2-win-x64.exe";
         let manifest = format!("{}  {}\n", exe_hash, asset);
         let sig_hex = to_hex(&sk.sign(manifest.as_bytes()).to_bytes());
 
@@ -532,10 +607,57 @@ mod tests {
         // 6. Non-official URL -> REJECTED
         assert!(validate_official_release_urls(
             "https://evil.example/app.exe",
-            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.1/SHA256SUMS.txt",
-            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.1/SHA256SUMS.txt.sig",
+            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.2/SHA256SUMS.txt",
+            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.2/SHA256SUMS.txt.sig",
         )
         .is_err());
+
+        // 7. Cross-tag mix (v2.0.2 exe + v2.0.1 manifest) -> REJECTED
+        assert!(validate_official_release_urls(
+            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.2/CountdownTimer-v2.0.2-win-x64.exe",
+            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.1/SHA256SUMS.txt",
+            "https://github.com/caonguyenthanhan/countdown-timer/releases/download/v2.0.2/SHA256SUMS.txt.sig",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn t20_anti_downgrade_and_replay_protection() {
+        let base = "https://github.com/caonguyenthanhan/countdown-timer/releases/download";
+        // Downgrade v2.0.1 -> v2.0.0 MUST be rejected
+        assert!(verify_no_downgrade(
+            "2.0.1",
+            &format!("{}/v2.0.0/CountdownTimer-v2.0.0-win-x64.exe", base),
+            "CountdownTimer-v2.0.0-win-x64.exe"
+        )
+        .is_err());
+
+        // Replay same version v2.0.1 -> v2.0.1 MUST be rejected
+        assert!(verify_no_downgrade(
+            "2.0.1",
+            &format!("{}/v2.0.1/CountdownTimer-v2.0.1-win-x64.exe", base),
+            "CountdownTimer-v2.0.1-win-x64.exe"
+        )
+        .is_err());
+
+        // Tag vs filename mismatch MUST be rejected
+        assert!(verify_no_downgrade(
+            "2.0.1",
+            &format!("{}/v2.0.2/CountdownTimer-v2.0.0-win-x64.exe", base),
+            "CountdownTimer-v2.0.0-win-x64.exe"
+        )
+        .is_err());
+
+        // Valid upgrade v2.0.1 -> v2.0.2 ACCEPTED
+        assert_eq!(
+            verify_no_downgrade(
+                "2.0.1",
+                &format!("{}/v2.0.2/CountdownTimer-v2.0.2-win-x64.exe", base),
+                "CountdownTimer-v2.0.2-win-x64.exe"
+            )
+            .unwrap(),
+            (2, 0, 2)
+        );
     }
 
     #[test]
@@ -554,7 +676,7 @@ mod tests {
         let cmd_ok = dir.join("swap_ok.cmd");
         fs::write(
             &cmd_ok,
-            build_transactional_swap_script(None, &staged, &target, &backup, false),
+            build_transactional_swap_script(None, &staged, &target, &backup, false, false),
         )
         .unwrap();
         let status = Command::new("cmd.exe")
@@ -571,20 +693,95 @@ mod tests {
         let cmd_rb = dir.join("swap_rb.cmd");
         fs::write(
             &cmd_rb,
-            build_transactional_swap_script(None, &staged, &target, &backup, false),
+            build_transactional_swap_script(None, &staged, &target, &backup, false, false),
         )
         .unwrap();
         let rb_status = Command::new("cmd.exe")
             .args(["/C", &cmd_rb.to_string_lossy()])
             .status()
             .unwrap();
-        assert_eq!(rb_status.code(), Some(2), "Corrupt staged file must trigger rollback exit 2");
-        assert_eq!(
-            fs::read(&target).unwrap(),
-            b"MZ_NEW_V2_BINARY_PAYLOAD",
-            "Rollback MUST restore previous healthy EXE intact"
-        );
+        assert_eq!(rb_status.code(), Some(2));
+        assert_eq!(fs::read(&target).unwrap(), b"MZ_NEW_V2_BINARY_PAYLOAD");
         assert!(!staged.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t21_rollback_when_new_exe_fails_to_start_or_crashes_immediately() {
+        let dir = std::env::temp_dir().join(format!("ct_launch_rb_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: New EXE is corrupt / unlaunchable by Windows -> Start-Process fails -> ROLLBACK
+        let target_exe = dir.join("CountdownTimer.exe");
+        let staged_exe = dir.join("CountdownTimer.update.exe");
+        let backup_exe = dir.join("CountdownTimer.exe.bak");
+        fs::write(&target_exe, b"MZ_HEALTHY_PREVIOUS_EXE").unwrap();
+        fs::write(&staged_exe, b"MZ_CORRUPT_UNLAUNCHABLE_PE_IMAGE_BYTES").unwrap();
+
+        let cmd1 = dir.join("swap_unlaunchable.cmd");
+        fs::write(
+            &cmd1,
+            build_transactional_swap_script(
+                None,
+                &staged_exe,
+                &target_exe,
+                &backup_exe,
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+        let st1 = Command::new("cmd.exe")
+            .args(["/C", &cmd1.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert_eq!(
+            st1.code(),
+            Some(2),
+            "Unlaunchable new EXE must trigger automatic rollback (exit 2)"
+        );
+        assert_eq!(
+            fs::read(&target_exe).unwrap(),
+            b"MZ_HEALTHY_PREVIOUS_EXE",
+            "Rollback must restore healthy previous EXE after spawn failure"
+        );
+
+        // Case 2: New executable launches but immediately crashes with exit code 1 -> ROLLBACK
+        let target_cmd = dir.join("app_probe.cmd");
+        let staged_cmd = dir.join("app_probe.update.cmd");
+        let backup_cmd = dir.join("app_probe.cmd.bak");
+        fs::write(&target_cmd, b"@echo off\r\nexit /b 0\r\n").unwrap();
+        fs::write(&staged_cmd, b"@echo off\r\nexit /b 1\r\n").unwrap();
+
+        let cmd2 = dir.join("swap_crash.cmd");
+        fs::write(
+            &cmd2,
+            build_transactional_swap_script(
+                None,
+                &staged_cmd,
+                &target_cmd,
+                &backup_cmd,
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+        let st2 = Command::new("cmd.exe")
+            .args(["/C", &cmd2.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert_eq!(
+            st2.code(),
+            Some(2),
+            "Crashing new binary must trigger automatic rollback (exit 2)"
+        );
+        assert_eq!(
+            fs::read(&target_cmd).unwrap(),
+            b"@echo off\r\nexit /b 0\r\n",
+            "Rollback must restore previous healthy binary after crash"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

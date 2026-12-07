@@ -36,28 +36,14 @@ jobs:
       - run: npm test
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: npm run tauri build
-      - name: Prepare Portable Asset, SHA256SUMS.txt & Ed25519 Signature
+      - name: Sign & Verify Portable Asset (Ed25519 + SHA256SUMS)
         shell: pwsh
         env:
           POWER_TIMER_SIGNING_PRIVATE_KEY: ${{ secrets.POWER_TIMER_SIGNING_PRIVATE_KEY }}
         run: |
-          if (-not $env:POWER_TIMER_SIGNING_PRIVATE_KEY) {
-            throw "Missing secret POWER_TIMER_SIGNING_PRIVATE_KEY"
-          }
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $asset = "CountdownTimer-${{ inputs.tag }}-win-x64.exe"
-          Copy-Item "src-tauri/target/release/countdown-timer.exe" "release-assets/$asset"
-          $hash = (Get-FileHash "release-assets/$asset" -Algorithm SHA256).Hash.ToLower()
-          [System.IO.File]::WriteAllText("release-assets/SHA256SUMS.txt", "$hash  $asset`n", [System.Text.Encoding]::ASCII)
-          python -c "
-          import os
-          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-          seed = bytes.fromhex(os.environ['POWER_TIMER_SIGNING_PRIVATE_KEY'].strip())
-          sk = Ed25519PrivateKey.from_private_bytes(seed)
-          data = open('release-assets/SHA256SUMS.txt', 'rb').read()
-          sig = sk.sign(data)
-          open('release-assets/SHA256SUMS.txt.sig', 'w', encoding='ascii').write(sig.hex() + '\n')
-          "
+          python scripts/sign-release.py sign --exe "src-tauri/target/release/countdown-timer.exe" --asset-name $asset --out-dir release-assets
+          python scripts/sign-release.py verify --dir release-assets --asset-name $asset
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

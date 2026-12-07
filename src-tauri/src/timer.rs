@@ -431,7 +431,7 @@ impl TimerEngine {
                             detail: Some(format!("+{}s", wall_delta_ms / 1000)),
                             at_epoch_ms: now_wall_ms,
                         });
-                        // Check if wall clock jumped past target while asleep
+                        // Check if wall clock jumped past target while asleep/hibernated
                         if let Some(target) = self.target_epoch_ms {
                             if now_wall_ms >= target {
                                 // Safe grace window instead of ambush execution
@@ -441,6 +441,11 @@ impl TimerEngine {
                                 self.target_epoch_ms = Some(now_wall_ms + grace_ms as i64);
                                 self.status = TimerStatus::PreWarning;
                                 return TickEffect::EnteredPreWarning;
+                            } else {
+                                // Resumed before target: keep remaining time synced with wall target
+                                let remaining_wall_ms = (target - now_wall_ms) as u64;
+                                self.mono_deadline =
+                                    Some(now_mono + Duration::from_millis(remaining_wall_ms));
                             }
                         }
                     } else {
@@ -775,6 +780,44 @@ mod tests {
         assert_eq!(snap.status, TimerStatus::Scheduled);
         assert_eq!(snap.action, PowerAction::Shutdown);
         assert_eq!(snap.remaining_ms, 600_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t19_hibernate_resume_before_deadline_resyncs_and_restart_recovers_safely() {
+        let (store, dir) = temp_store();
+        let mut engine = TimerEngine::new(store);
+        let base_mono = Instant::now();
+        let base_wall = 1_700_000_000_000i64;
+
+        // 10-minute shutdown scheduled
+        engine
+            .schedule_duration_at(PowerAction::Shutdown, 600, None, base_mono, base_wall)
+            .unwrap();
+
+        // Simulate 4-minute Hibernate (wall jumps +240s, monotonic advances 1s)
+        let eff = engine.tick_with_now(base_mono + Duration::from_secs(1), base_wall + 240_000);
+        assert_eq!(eff, TickEffect::StateChanged);
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, TimerStatus::Scheduled);
+        assert_eq!(snap.remaining_ms, 360_000); // Resynced to exact 6m remaining
+        assert_eq!(snap.notice.unwrap().kind, NoticeKind::SleepResumeDetected);
+
+        // Simulate 5m30s more Hibernate (total 9m30s -> 30s left <= 60s warning threshold)
+        let eff2 = engine.tick_with_now(base_mono + Duration::from_secs(2), base_wall + 570_000);
+        assert_eq!(eff2, TickEffect::EnteredPreWarning);
+        assert_eq!(engine.snapshot().status, TimerStatus::PreWarning);
+        assert_eq!(engine.snapshot().remaining_ms, 30_000);
+
+        // Simulate abrupt OS Restart while schedule active (engine dropped without cancel)
+        drop(engine);
+        let rebooted = TimerEngine::new(PersistenceStore::new(dir.clone()));
+        let reboot_snap = rebooted.snapshot();
+        assert_eq!(reboot_snap.status, TimerStatus::Idle);
+        assert_eq!(
+            reboot_snap.notice.unwrap().kind,
+            NoticeKind::RecoveredFromUnexpectedExit
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

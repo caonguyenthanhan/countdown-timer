@@ -1,40 +1,50 @@
-# D-003 — Owner E2E Verification Checklist (`v2.0.1` QA Candidate)
+# D-003 — Mandatory Owner E2E Acceptance Checklist (`v2.0.1`)
 
-- **Branch:** `release/v2.0.1-stabilization` (not merged, not published)
-- **Target Binary:** `src-tauri/target/release/countdown-timer.exe` (`v2.0.1`)
-- **Precondition:** Close any running `v2.0.0` instance first so Single Instance tests `v2.0.1`.
-
----
-
-## 1. Portable-First & Single Instance
-- [ ] **P-01 Standalone launch:** Double-click `countdown-timer.exe` directly from any folder → opens within ~1s, Dark Quiet Mint UI, Vietnamese default, zero installer prompts.
-- [ ] **P-02 `portable.flag` mode:** Place empty `portable.flag` beside EXE, open Settings → confirm Storage Mode shows `Portable (portable.flag)` and path points to `<exe_dir>\data`. Remove `portable.flag` → reverts to `%LOCALAPPDATA%\CountdownTimer`.
-- [ ] **P-03 Single Instance:** While `countdown-timer.exe` is running, double-click EXE a second time → existing window focuses, Task Manager shows exactly **1** `countdown-timer.exe` process.
-- [ ] **P-04 Clean Exit at Idle:** With no active timer, click window `×` → wait 3s → verify in Task Manager / PowerShell (`Get-Process countdown-timer`) that **0** `countdown-timer.exe` AND **0** orphaned child `msedgewebview2.exe` remain.
-
-## 2. Core Timer, Conflicts & Physical Power Execution
-- [ ] **T-01 Quick Preset & Mini Timer:** Select `10m`, confirm dialog → ring counts down smoothly; toggle Mini button → always-on-top mini timer stays synced; test `+5m` and `Cancel`.
-- [ ] **T-02 Exact-Time Schedule:** Switch to `At time (HH:MM)`, schedule 2 minutes ahead → target time matches local clock, cancel cleanly.
-- [ ] **T-03 Pre-Execution Warning:** Set warning to `15s` in Settings, schedule `1m` (or custom 1 min) → verify amber warning banner appears at `00:00:15` and main window comes to foreground; click `Cancel`.
-- [ ] **T-04 Physical Sleep Test:** Schedule `Sleep` (1 min, non-forced) → confirm PC enters Sleep cleanly; wake PC → app shows verified OS status (no false error).
-- [ ] **T-05 Physical Restart / Shutdown Test (Optional / Non-Critical Session):** Save all open work, schedule `Restart` (non-forced default) → verify OS restarts cleanly (apps with unsaved work are allowed to prompt since `/f` is omitted by default).
-- [ ] **T-06 Sleep/Resume Safety:** Schedule `Shutdown` for `2m`, manually put PC to Sleep for `3m`, wake PC → verify app does **NOT** ambush-shutdown immediately; enters 30s `Pre-Warning` grace window with Sleep/Resume notice.
-
-## 3. Optional Quick Shortcut Manager, Taskbar & Hibernate
-- [ ] **S-01 No Auto-Creation:** On fresh first launch, verify **0** Power Timer shortcuts were auto-created on Desktop.
-- [ ] **S-02 Hibernate Check:** Open Settings → Quick Shortcut Manager → verify Hibernate checkbox reflects OS availability (`powercfg /a`) without modifying Windows power config.
-- [ ] **S-03 Preview & Selective Creation:** Check `Shutdown` + `Schedule`, click **Preview & Create / Update** → inspect exact `.lnk` names & commands (`shutdown.exe /s /t 0` — no `/f`, no `/hybrid`) → Confirm → verify 2 Quiet Mint icons appear on Desktop.
-- [ ] **S-04 Manual Taskbar Pinning:** Enable Taskbar helper toggle (confirm it was OFF by default) → click **Open Desktop Folder** → right-click `Power Timer - Schedule.lnk` → *Pin to taskbar* → verify pinned icon works (zero Registry hack).
-- [ ] **S-05 Per-Shortcut & Full Removal:** Click `×` on 1 shortcut → only that shortcut removed. Click **Remove All** → remaining app shortcuts removed, user's own Desktop shortcuts untouched.
-
-## 4. Startup, Uninstall & Signed Auto-Update
-- [ ] **U-01 Startup Default OFF:** Open Settings → confirm **Start with Windows** is unchecked by default. Toggle ON → verify `HKCU\...\Run\CountdownTimer` appears; toggle OFF → verify key is removed cleanly.
-- [ ] **U-02 Signed Auto-Update Readiness:** Click **Check for Updates (GitHub)** → verifies response against `v2.0.0` (which has no `.sig` and is older than `2.0.1`) → reports up-to-date and never downloads unsigned binary.
-- [ ] **U-03 DPI Spot-Check:** Verify layout readability at 100%, 125%, and 150% Windows display scaling (no clipped buttons, Settings scrolls cleanly).
-- [ ] **U-04 Clean Uninstall:** Click **Clear Data & Remove Windows Startup** → confirm dialog → verify data folder & Run key cleared and process exits cleanly.
+- **Branch:** `release/v2.0.1-stabilization` (isolated — **NOT merged, NOT published**)
+- **Owner Portable QA Folder:** `D:\desktop\PowerTimer-v2.0.1-QA\CountdownTimer-v2.0.1-win-x64.exe`
+- **Precondition:** Close any running `v2.0.0` instance first; save all important work before running physical power tests.
 
 ---
 
-## Owner Acceptance Sign-Off
-- [ ] All critical E2E checks passed on real Windows hardware.
-- [ ] Approved to upload `POWER_TIMER_SIGNING_PRIVATE_KEY` (from `%USERPROFILE%\.power-timer-signing\ed25519_private_seed.hex`) to GitHub Secrets, merge `release/v2.0.1-stabilization` into `main`, and publish signed `v2.0.1` release.
+## A. Mandatory Power & Schedule E2E (BẮT BUỘC — 4/4 Must Pass)
+
+### 1. Schedule (Mở giao diện, hẹn giờ Duration & Exact-Time, xung đột lịch)
+- [ ] **E2E-SCH-1:** Open `CountdownTimer-v2.0.1-win-x64.exe` → verify launch < 1s, Quiet Mint UI, Light/Dark & EN/VI switch cleanly.
+- [ ] **E2E-SCH-2:** Create Desktop `Schedule` shortcut via Settings → Quick Shortcut Manager (after reviewing Preview) → double-click `Power Timer - Schedule.lnk` → opens/focuses Power Timer window (Single Instance: only **1** process running).
+- [ ] **E2E-SCH-3:** Start a `10m` Duration countdown → toggle Floating Mini Timer → click `+5m` → verify both Main & Mini stay synced → cancel cleanly.
+- [ ] **E2E-SCH-4:** Switch to `At time (HH:MM)` → schedule 2 minutes ahead → verify target time matches local clock → cancel cleanly.
+
+### 2. Active Schedule Behavior on Close Window, Hibernate & Restart
+- [ ] **E2E-ACT-1 (Close Window while Active — Tray ON):** Start a `10m` schedule with *Minimize to System Tray* ON → click `×` → verify window hides to tray, tray tooltip keeps counting down, clicking tray restores active window.
+- [ ] **E2E-ACT-2 (Close Window while Active — Tray OFF):** Uncheck *Minimize to System Tray*, start a `10m` schedule, click `×` → verify schedule cancels cleanly and **0** processes survive.
+- [ ] **E2E-ACT-3 (Active Schedule Across Hibernate):** Start a `10m` Shutdown schedule → trigger Windows Hibernate for ~2 min → wake PC → verify `Sleep/resume detected` notice appears and remaining time resyncs accurately (~8m remaining; never desyncs; if past deadline enters safe 30s Pre-Warning grace window, never ambush-executes).
+- [ ] **E2E-ACT-4 (Active Schedule Across Restart):** Start a `10m` Shutdown schedule → manually restart Windows → after reboot, launch `CountdownTimer-v2.0.1-win-x64.exe` → verify app starts cleanly in `Idle` with `Previous session ended unexpectedly` notice and does **NOT** auto-execute stale shutdown.
+
+### 3. Hibernate (BẮT BUỘC — Shortcut trực tiếp & không đổi power config)
+- [ ] **E2E-HIB-1:** In Settings → Quick Shortcut Manager, verify Hibernate availability matches `powercfg /a` (read-only; Windows power settings untouched).
+- [ ] **E2E-HIB-2:** Create `Power Timer - Hibernate.lnk` (Preview confirms `shutdown.exe /h`, no `/f`, no `/hybrid`) → double-click shortcut → confirm Windows enters Hibernate directly without launching Power Timer → wake PC cleanly.
+
+### 4. Restart (BẮT BUỘC — Non-forced default)
+- [ ] **E2E-RST-1 (Scheduled Restart):** Open Notepad with unsaved text (or close critical apps) → schedule `Restart` (1 min, default **non-forced** — verify `/f` toggle is OFF) → confirm Pre-Warning appears → let timer hit `00:00:00` → confirm Windows initiates clean non-forced Restart (and verify OS confirmed execution).
+- [ ] **E2E-RST-2 (Quick Restart Shortcut):** Create `Power Timer - Restart.lnk` (`shutdown.exe /r /t 0`, no `/f`) → double-click → confirm immediate full Restart without launching Power Timer.
+
+### 5. Shutdown (BẮT BUỘC — Full Shutdown, Non-forced default)
+- [ ] **E2E-SHD-1 (Scheduled Shutdown):** Schedule `Shutdown` (1 min, default **non-forced**) → verify Pre-Warning window brings app to focus → let timer reach `00:00:00` → confirm Windows executes full non-forced Shutdown.
+- [ ] **E2E-SHD-2 (Quick Shutdown Shortcut):** Create `Power Timer - Shutdown.lnk` (`shutdown.exe /s /t 0`, no `/f`, no `/hybrid`) → double-click → confirm immediate full Shutdown without launching Power Timer.
+
+---
+
+## B. Desktop / Taskbar Shortcuts, Idle Exit & Portable Hygiene
+- [ ] **E2E-HYG-1:** Confirm **0** Desktop shortcuts auto-created on first run.
+- [ ] **E2E-HYG-2:** Verify Taskbar helper is **OFF** by default; turn ON → click *Open Desktop Folder* → right-click `Power Timer - Schedule.lnk` → *Pin to taskbar* → verify pinned icon works (no Registry hack).
+- [ ] **E2E-HYG-3:** Delete 1 shortcut via `×` button, then click *Remove All* → verify all Power Timer shortcuts deleted and all user-owned Desktop shortcuts untouched.
+- [ ] **E2E-HYG-4:** Close app at `Idle` → verify in Task Manager that **0** `CountdownTimer` and **0** child `msedgewebview2.exe` remain (WebView2 idle RAM accepted because zero processes survive exit).
+- [ ] **E2E-HYG-5:** Verify `portable.flag` placed beside EXE switches Storage Mode to `Portable (portable.flag)` (`./data`).
+- [ ] **E2E-HYG-6:** Verify **Start with Windows** defaults to **OFF**; test toggle ON/OFF and test **Clear Data & Remove Windows Startup**.
+
+---
+
+## C. Signing Baseline & Final Owner Sign-Off
+- [ ] **E2E-SIG-1:** Back up `%USERPROFILE%\.power-timer-signing\ed25519_private_seed.hex` to Password Manager + offline encrypted media (see `docs/D-003/signing-baseline.md`).
+- [ ] **E2E-SIG-2:** Upload the 64-hex seed to GitHub Secret `POWER_TIMER_SIGNING_PRIVATE_KEY`.
+- [ ] **OWNER ACCEPTANCE:** All mandatory E2E items above verified on real Windows hardware → approve merge of `release/v2.0.1-stabilization` into `main` and publishing signed GitHub Release `v2.0.1`.
