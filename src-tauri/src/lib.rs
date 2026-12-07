@@ -11,12 +11,25 @@ use std::time::Duration;
 use system::{SystemInfo, UpdateInfo};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use timer::{TickEffect, TimerEngine, TimerSnapshot, TimerStatus};
+
+const MINI_WINDOW_WIDTH: f64 = 300.0;
+const MINI_WINDOW_HEIGHT: f64 = 84.0;
 
 pub struct AppState {
     engine: Arc<Mutex<TimerEngine>>,
     executor: Arc<dyn PowerExecutor>,
+    mini_op_lock: Arc<Mutex<()>>,
+}
+
+fn mini_background_color(theme: &str) -> Color {
+    if theme == "light" {
+        Color(0xF0, 0xF4, 0xF1, 0xFF) // Quiet Mint Light --bg
+    } else {
+        Color(0x10, 0x16, 0x14, 0xFF) // Quiet Mint Dark --bg
+    }
 }
 
 fn format_hms(ms: u64) -> String {
@@ -53,26 +66,51 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-fn toggle_mini(app: &AppHandle) -> bool {
+/// Must ONLY be called off the main / WebView2 IPC thread (via `spawn_blocking`)
+/// to prevent Windows WebView2 re-entrant creation deadlocks (wry#583).
+fn toggle_mini_off_thread(app: &AppHandle) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    let _guard = state
+        .mini_op_lock
+        .lock()
+        .map_err(|_| "Mini window lock poisoned".to_string())?;
+
     if let Some(win) = app.get_webview_window("mini") {
         let _ = win.destroy();
-        false
+        Ok(false)
     } else {
-        let built = WebviewWindowBuilder::new(
-            app,
-            "mini",
-            WebviewUrl::App("index.html?window=mini".into()),
-        )
-        .title("Countdown Mini")
-        .inner_size(268.0, 84.0)
-        .resizable(false)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .visible(true)
-        .build();
-        built.is_ok()
+        let theme = state
+            .engine
+            .lock()
+            .map(|e| e.preferences().theme.clone())
+            .unwrap_or_else(|_| "dark".to_string());
+        let bg = mini_background_color(&theme);
+
+        WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("index.html".into()))
+            .title("Countdown Mini")
+            .inner_size(MINI_WINDOW_WIDTH, MINI_WINDOW_HEIGHT)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(true)
+            .background_color(bg)
+            .build()
+            .map_err(|e| format!("Failed to create mini window: {}", e))?;
+        Ok(true)
     }
+}
+
+fn close_mini_off_thread(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _guard = state
+        .mini_op_lock
+        .lock()
+        .map_err(|_| "Mini window lock poisoned".to_string())?;
+    if let Some(win) = app.get_webview_window("mini") {
+        let _ = win.destroy();
+    }
+    Ok(())
 }
 
 fn prepare_clean_shutdown(app: &AppHandle) {
@@ -295,8 +333,17 @@ fn dismiss_notice(app: AppHandle, state: State<'_, AppState>) -> Result<TimerSna
 }
 
 #[tauri::command]
-fn toggle_mini_window(app: AppHandle) -> bool {
-    toggle_mini(&app)
+async fn toggle_mini_window(app: AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || toggle_mini_off_thread(&app))
+        .await
+        .map_err(|e| format!("Mini toggle task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn close_mini_window(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || close_mini_off_thread(&app))
+        .await
+        .map_err(|e| format!("Mini close task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -377,7 +424,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
             "mini" => {
-                toggle_mini(app);
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = toggle_mini_off_thread(&app_clone);
+                });
             }
             "add5" => {
                 let state = app.state::<AppState>();
@@ -444,7 +494,11 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }))
-        .manage(AppState { engine, executor })
+        .manage(AppState {
+            engine,
+            executor,
+            mini_op_lock: Arc::new(Mutex::new(())),
+        })
         .setup(move |app| {
             setup_tray(app.handle())?;
             spawn_authoritative_ticker(app.handle().clone(), ticker_engine, ticker_exec);
@@ -490,8 +544,32 @@ pub fn run() {
             update_preferences,
             dismiss_notice,
             toggle_mini_window,
+            close_mini_window,
             show_main_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Countdown Timer");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t22_mini_window_config_and_theme_bg_invariants() {
+        assert!(
+            MINI_WINDOW_WIDTH >= 300.0,
+            "Mini window width must accommodate 4 active controls without clipping"
+        );
+        assert_eq!(MINI_WINDOW_HEIGHT, 84.0);
+        assert_eq!(mini_background_color("dark"), Color(0x10, 0x16, 0x14, 0xFF));
+        assert_eq!(
+            mini_background_color("light"),
+            Color(0xF0, 0xF4, 0xF1, 0xFF)
+        );
+        assert_eq!(
+            mini_background_color("unknown"),
+            Color(0x10, 0x16, 0x14, 0xFF)
+        );
+    }
 }

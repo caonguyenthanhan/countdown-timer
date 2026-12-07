@@ -4,6 +4,7 @@
 
 :root,
 html[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #101614;
   --surface: #18211e;
   --raised: #202c27;
@@ -22,6 +23,7 @@ html[data-theme="dark"] {
 }
 
 html[data-theme="light"] {
+  color-scheme: light;
   --bg: #f0f4f1;
   --surface: #ffffff;
   --raised: #e9f0ec;
@@ -38,6 +40,13 @@ html[data-theme="light"] {
 }
 
 @layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
   body {
     background-color: var(--bg);
     color: var(--text);
@@ -50,6 +59,25 @@ html[data-theme="light"] {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
   }
+}
+
+/* Subtle Quiet Mint single scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
 }
 
 .font-mono-tabular {

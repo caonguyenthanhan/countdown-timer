@@ -11,6 +11,23 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export function detectMiniWindow(tauriLabel?: string | null, search?: string): boolean {
+  if (tauriLabel === "mini") return true;
+  if (tauriLabel && tauriLabel !== "mini") return false;
+  if (!search) return false;
+  return new URLSearchParams(search).get("window") === "mini";
+}
+
+function getTauriWindowLabel(): string | null {
+  if (typeof window === "undefined") return null;
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+    }
+  ).__TAURI_INTERNALS__;
+  return internals?.metadata?.currentWindow?.label ?? null;
+}
+
 const DEFAULT_SNAPSHOT: TimerSnapshot = {
   status: "idle",
   action: "shutdown",
@@ -41,6 +58,15 @@ function emitBrowser() {
 
 export const host = {
   isDesktop: isTauriRuntime,
+
+  isMiniWindow(): boolean {
+    if (typeof window === "undefined") return false;
+    return detectMiniWindow(getTauriWindowLabel(), window.location.search);
+  },
+
+  getFallbackSnapshot(): TimerSnapshot {
+    return { ...DEFAULT_SNAPSHOT };
+  },
 
   async getState(): Promise<TimerSnapshot> {
     if (!isTauriRuntime()) return { ...browserState };
@@ -182,6 +208,12 @@ export const host = {
     if (!isTauriRuntime()) return false;
     const { invoke } = await import("@tauri-apps/api/core");
     return invoke<boolean>("toggle_mini_window");
+  },
+
+  async closeMiniWindow(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("close_mini_window");
   },
 
   async showMainWindow(): Promise<void> {

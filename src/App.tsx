@@ -6,29 +6,46 @@ import type { TimerSnapshot } from "./types/timer";
 
 export function App() {
   const [snapshot, setSnapshot] = useState<TimerSnapshot | null>(null);
-  const isMini =
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("window") === "mini";
+  const isMini = host.isMiniWindow();
 
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
 
-    host.getState().then((initial) => {
-      if (active) setSnapshot(initial);
-    });
+    host
+      .getState()
+      .then((initial) => {
+        if (active) setSnapshot(initial);
+      })
+      .catch(() => {
+        if (active) setSnapshot(host.getFallbackSnapshot());
+      });
 
-    host.subscribeState((next) => {
-      if (active) setSnapshot(next);
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    host
+      .subscribeState((next) => {
+        if (active) setSnapshot(next);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
 
     return () => {
       active = false;
       if (unlisten) unlisten();
     };
   }, []);
+
+  useEffect(() => {
+    if (!isMini || snapshot) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        host.closeMiniWindow().catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMini, snapshot]);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -41,7 +58,7 @@ export function App() {
   if (!snapshot) {
     return (
       <div
-        className="min-h-screen flex items-center justify-center text-xs"
+        className="h-screen w-screen overflow-hidden flex items-center justify-center text-xs"
         style={{ background: "var(--bg)", color: "var(--muted)" }}
       >
         Loading...

@@ -79,6 +79,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
   const [showSettings, setShowSettings] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [showUninstallConfirm, setShowUninstallConfirm] = useState(false);
+  const [miniBusy, setMiniBusy] = useState(false);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [shortcutsInfo, setShortcutsInfo] = useState<ShortcutsStatus | null>(null);
   const [selectedShortcuts, setSelectedShortcuts] = useState<Record<string, boolean>>({
@@ -197,12 +198,12 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
 
   return (
     <div
-      className="min-h-screen flex flex-col"
+      className="h-screen overflow-hidden flex flex-col"
       style={{ background: "var(--bg)", color: "var(--text)" }}
     >
       {/* Top Bar */}
       <header
-        className="flex items-center justify-between px-4 py-3 border-b"
+        className="shrink-0 flex items-center justify-between px-4 py-3 border-b"
         style={{ background: "var(--surface)", borderColor: "var(--line)" }}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -227,10 +228,21 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => host.toggleMiniWindow()}
+            disabled={miniBusy}
+            onClick={async () => {
+              if (miniBusy) return;
+              setMiniBusy(true);
+              try {
+                await host.toggleMiniWindow();
+              } catch (err) {
+                setErrorMsg(String(err));
+              } finally {
+                setMiniBusy(false);
+              }
+            }}
             aria-label={t(lang, "miniToggle")}
             title={t(lang, "miniToggle")}
-            className="w-8 h-8 rounded-lg border flex items-center justify-center transition"
+            className="w-8 h-8 rounded-lg border flex items-center justify-center transition disabled:opacity-50"
             style={{ background: "var(--raised)", borderColor: "var(--line)" }}
           >
             <PictureInPicture2 className="w-4 h-4" />
@@ -270,8 +282,8 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="flex-1 p-4 flex flex-col gap-3">
+      {/* Main Content (Single Scroll Container) */}
+      <main className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-3">
         {/* Notices */}
         {snapshot.notice && (
           <div
@@ -325,7 +337,7 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
 
         {showSettings ? (
           <section
-            className="rounded-xl border p-4 space-y-4 overflow-y-auto max-h-[calc(100vh-120px)]"
+            className="rounded-xl border p-4 space-y-4 shrink-0"
             style={{ background: "var(--surface)", borderColor: "var(--line)" }}
           >
             <div
@@ -908,14 +920,14 @@ export function MainView({ snapshot, onSnapshot }: MainViewProps) {
 
       {/* Footer */}
       <footer
-        className="px-4 py-2 border-t flex items-center justify-between text-[11px]"
+        className="shrink-0 px-4 py-2 border-t flex items-center justify-between text-[11px]"
         style={{ background: "var(--surface)", borderColor: "var(--line)", color: "var(--muted)" }}
       >
         <span className="flex items-center gap-1.5 font-mono-tabular">
           <Clock className="w-3.5 h-3.5" />
           {nowClock}
         </span>
-        <span>v2.0.1 • {t(lang, "offlineFooter")}</span>
+        <span>v2.0.2 • {t(lang, "offlineFooter")}</span>
       </footer>
 
       {/* Confirmation Dialog */}
